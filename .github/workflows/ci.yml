@@ -24,6 +24,17 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets --workspace -- -D warnings
 
+  benchmarks:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: benches
+    steps:
+      - uses: actions/checkout@v5
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --bench hll -- -D warnings
+      - run: cargo test --locked --bench hll
+
   compatibility:
     runs-on: ubuntu-latest
     steps:
