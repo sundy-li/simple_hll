@@ -1,0 +1,413 @@
+//! The hash of [`HyperLogLog::add_object`](crate::HyperLogLog::add_object), frozen.
+//!
+//! `ahash` picks its algorithm at build time: an AES one when the target has the `aes` feature
+//! (`-C target-cpu=native` on most x86 machines), a "fallback" one otherwise, and, on nightly
+//! compilers, shortcuts for integer types. Its output also changed between 0.8 patch releases.
+//! So the same value hashed with the same fixed seeds gave different registers in different
+//! builds, and merging them silently overcounted.
+//!
+//! [`StableAHash`] reproduces the hash that simple_hll 0.0.5 gave with `ahash` 0.8.12 on a
+//! 64-bit little-endian target without AES, built with a nightly compiler: the build Databend
+//! ships. It depends on no target feature, compiler channel or dependency version. Like every
+//! hash fed through [`Hash`], it also depends on how std's `Hash` impls feed the hasher, which
+//! has not changed in practice; the golden tests below would catch it.
+//!
+//! The code is a minimal copy of `ahash` 0.8.12 (`fallback_hash.rs`, `specialize.rs`,
+//! `random_state.rs`, `operations.rs`), Copyright (c) 2018 Tom Kaitchuck, licensed under
+//! Apache-2.0 OR MIT.
+
+use core::any::type_name;
+use core::hash::{Hash, Hasher as _};
+
+/// The seeds simple_hll has always passed to `ahash::RandomState::with_seeds`.
+const SEEDS: [u64; 4] = [
+    0x355e438b4b1478c7,
+    0xd0e8453cd135b473,
+    0xf7b252066a57836a,
+    0xb8a829e3713c09bf,
+];
+
+/// `ahash::random_state::PI2`, mixed into the seeds by `RandomState::with_seeds`.
+const PI2: [u64; 4] = [
+    0x4528_21e6_38d0_1377,
+    0xbe54_66cf_34e9_0c6c,
+    0xc0ac_29b7_c97c_50dd,
+    0x3f84_d5b5_b547_0917,
+];
+
+const MULTIPLE: u64 = 6364136223846793005;
+const ROT: u32 = 23;
+
+/// The `ahash` 0.8.12 fallback hash with simple_hll's fixed seeds, the default hash of
+/// [`HyperLogLog::add_object`](crate::HyperLogLog::add_object).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StableAHash;
+
+impl crate::Hasher for StableAHash {
+    /// Same as `ahash::RandomState::with_seeds(..).hash_one(x)` in the build described in the
+    /// [module docs](self).
+    #[inline]
+    fn hll_hash<T: Hash>(x: T) -> u64 {
+        let mut state = State::new();
+        match Shortcut::of::<T>() {
+            Shortcut::None => {
+                x.hash(&mut state);
+                state.finish()
+            }
+            // `ahash` hashes these with `AHasherU64` / `AHasherFixed`, which update the state
+            // as `AHasher` does, but finish without the final rotation.
+            Shortcut::Fixed => {
+                x.hash(&mut state);
+                state.short_finish()
+            }
+            Shortcut::Str => {
+                let mut state = StrState(state);
+                x.hash(&mut state);
+                state.0.finish()
+            }
+        }
+    }
+}
+
+/// The types `ahash`'s nightly-only specialization (`specialize.rs`) hashes differently.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shortcut {
+    None,
+    Fixed,
+    Str,
+}
+
+impl Shortcut {
+    /// Detected by name because stable Rust has no specialization, and `TypeId` would need
+    /// `T: 'static`. The name of a primitive type is the type itself; a path-qualified user
+    /// type can not collide with it. Constant per `T`, so this folds away.
+    #[inline(always)]
+    fn of<T: ?Sized>() -> Self {
+        let name = type_name::<T>();
+        let name = name.strip_prefix('&').unwrap_or(name);
+        let by_value = !type_name::<T>().starts_with('&');
+        match name {
+            "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "u128" | "i128"
+            | "usize" | "isize" => Shortcut::Fixed,
+            // `ahash` specializes `String` and `Vec<u8>`, but not references to them.
+            "alloc::string::String" | "alloc::vec::Vec<u8>" if by_value => Shortcut::Str,
+            _ => Shortcut::None,
+        }
+    }
+}
+
+#[inline(always)]
+const fn folded_multiply(s: u64, by: u64) -> u64 {
+    let result = (s as u128).wrapping_mul(by as u128);
+    (result as u64) ^ ((result >> 64) as u64)
+}
+
+#[inline(always)]
+fn read_u64(data: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(data[at..at + 8].try_into().unwrap())
+}
+
+/// `ahash::operations::read_small`, for at most 8 bytes.
+#[inline(always)]
+fn read_small(data: &[u8]) -> [u64; 2] {
+    let len = data.len();
+    match len {
+        0 => [0, 0],
+        1 => [data[0] as u64; 2],
+        2 | 3 => [
+            u16::from_le_bytes([data[0], data[1]]) as u64,
+            data[len - 1] as u64,
+        ],
+        _ => [
+            u32::from_le_bytes(data[..4].try_into().unwrap()) as u64,
+            u32::from_le_bytes(data[len - 4..].try_into().unwrap()) as u64,
+        ],
+    }
+}
+
+/// `ahash::fallback_hash::AHasher` keyed with [`SEEDS`].
+struct State {
+    buffer: u64,
+    pad: u64,
+    extra_keys: [u64; 2],
+}
+
+impl State {
+    #[inline(always)]
+    fn new() -> Self {
+        // `RandomState::with_seeds` xors in PI2; `AHasher::from_random_state` takes
+        // (buffer, pad, extra_keys) = (k1, k0, [k2, k3]).
+        State {
+            buffer: SEEDS[1] ^ PI2[1],
+            pad: SEEDS[0] ^ PI2[0],
+            extra_keys: [SEEDS[2] ^ PI2[2], SEEDS[3] ^ PI2[3]],
+        }
+    }
+
+    #[inline(always)]
+    fn update(&mut self, new_data: u64) {
+        self.buffer = folded_multiply(new_data ^ self.buffer, MULTIPLE);
+    }
+
+    /// Takes a 128-bit block as its (low, high) halves.
+    #[inline(always)]
+    fn large_update(&mut self, low: u64, high: u64) {
+        let combined = folded_multiply(low ^ self.extra_keys[0], high ^ self.extra_keys[1]);
+        self.buffer = (self.buffer.wrapping_add(self.pad) ^ combined).rotate_left(ROT);
+    }
+
+    #[inline(always)]
+    fn short_finish(&self) -> u64 {
+        folded_multiply(self.buffer, self.pad)
+    }
+}
+
+impl core::hash::Hasher for State {
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.update(i as u64);
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.update(i as u64);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.update(i as u64);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.update(i);
+    }
+
+    #[inline]
+    fn write_u128(&mut self, i: u128) {
+        self.large_update(i as u64, (i >> 64) as u64);
+    }
+
+    /// As a `u64` on every target, as `ahash` does on 64-bit ones.
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.update(i as u64);
+    }
+
+    #[inline]
+    fn write(&mut self, input: &[u8]) {
+        let mut data = input;
+        let len = data.len();
+        self.buffer = self.buffer.wrapping_add(len as u64).wrapping_mul(MULTIPLE);
+        if len > 16 {
+            self.large_update(read_u64(data, len - 16), read_u64(data, len - 8));
+            while data.len() > 16 {
+                self.large_update(read_u64(data, 0), read_u64(data, 8));
+                data = &data[16..];
+            }
+        } else if len > 8 {
+            self.large_update(read_u64(data, 0), read_u64(data, len - 8));
+        } else {
+            let [low, high] = read_small(data);
+            self.large_update(low, high);
+        }
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        let rot = (self.buffer & 63) as u32;
+        folded_multiply(self.buffer, self.pad).rotate_left(rot)
+    }
+}
+
+/// `ahash::fallback_hash::AHasherStr`: hashes the bytes of a `String` or `Vec<u8>` and ignores
+/// the length prefix and terminator that their `Hash` impls also write.
+struct StrState(State);
+
+impl core::hash::Hasher for StrState {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        if bytes.len() > 8 {
+            self.0.write(bytes)
+        } else {
+            let value = read_small(bytes);
+            self.0.buffer =
+                folded_multiply(value[0] ^ self.0.buffer, value[1] ^ self.0.extra_keys[1]);
+            self.0.pad = self.0.pad.wrapping_add(bytes.len() as u64);
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, _i: u8) {}
+
+    #[inline]
+    fn write_u16(&mut self, _i: u16) {}
+
+    #[inline]
+    fn write_u32(&mut self, _i: u32) {}
+
+    #[inline]
+    fn write_u64(&mut self, _i: u64) {}
+
+    #[inline]
+    fn write_u128(&mut self, _i: u128) {}
+
+    #[inline]
+    fn write_usize(&mut self, _i: usize) {}
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0.finish()
+    }
+}
+
+#[cfg(test)]
+// `&x` and `x` take different `ahash` paths, so the borrows are the point.
+#[allow(clippy::needless_borrows_for_generic_args, clippy::needless_borrow)]
+mod tests {
+    use super::StableAHash;
+    use crate::Hasher;
+
+    fn h<T: core::hash::Hash>(x: T) -> u64 {
+        StableAHash::hll_hash(x)
+    }
+
+    /// Produced by `ahash` 0.8.12 `RandomState::with_seeds(SEEDS).hash_one(x)`, built with
+    /// nightly-2026-10-25 for x86_64-unknown-linux-gnu without AES.
+    #[test]
+    fn test_matches_ahash_0_8_12_golden_values() {
+        let long: String = (0..100u8).map(|i| (b'a' + i % 26) as char).collect();
+        let cases = [
+            (h(&0u8), 0x0cdf2f770e35d20b),
+            (h(&255u8), 0x7d42bfa51d754105),
+            (h(&1u16), 0xd75776414242a799),
+            (h(&65535u16), 0x1d6ce13e0138ed4f),
+            (h(&7u32), 0xfd35fc29d8f4c300),
+            (h(&u32::MAX), 0xaf57db42735cf46e),
+            (h(&0u64), 0x0cdf2f770e35d20b),
+            (h(&42u64), 0x30f8447ee725e964),
+            (h(&u64::MAX), 0xbbbe3cf7e051c3cb),
+            (h(&-1i8), 0x7d42bfa51d754105),
+            (h(&-2i16), 0xbb7dc31d89af74b0),
+            (h(&-3i32), 0x2b1a967e1785b6a7),
+            (h(&-4i64), 0x92423ee17c14657e),
+            (h(&i64::MIN), 0xb877b0b4a922a21c),
+            (h(&0u128), 0x3c1c9e8e9bfd8652),
+            (h(&u128::MAX), 0x8fd851ed006522c4),
+            (h(&-5i128), 0xd9560610586a7e17),
+            (h(&0usize), 0x0cdf2f770e35d20b),
+            (h(&12345usize), 0x296e026c0698a0c7),
+            (h(&-6isize), 0x5c722295837128dc),
+            (h(42u64), 0x30f8447ee725e964),
+            (h(7u8), 0xfd35fc29d8f4c300),
+            (h(-9i32), 0x31f74bf4cba8da7e),
+            (h(5u128), 0x036f4ee5ff0787a7),
+            (h(3usize), 0x0f4eb0159c208a33),
+            (h(&true), 0xd75776414242a799),
+            (h(&'x'), 0xd810f780b706e86c),
+            (h(&()), 0xc4c090dc4bddc550),
+            (h(&(1u32, 2u64)), 0xdaa0a514d5febde7),
+            (h(&Some(3u64)), 0x74c2f1363186b60f),
+            (h(&None::<u64>), 0x41619be5eee1c6ba),
+            (h(&[1u64, 2, 3]), 0x9e46317da5866dcc),
+            (h(""), 0xce40d8881d5fde0f),
+            (h("a"), 0x0089501cf514df12),
+            (h("ab"), 0xf2e940a0758467d4),
+            (h("abc"), 0x3d9cc0d9b2dad4f6),
+            (h("abcd"), 0xd1504ca9627bb0c3),
+            (h("abcdefg"), 0xe5d05385b2abbdeb),
+            (h("abcdefgh"), 0x4c992ac47c2301db),
+            (h("abcdefghi"), 0x19eb4e9dce8189db),
+            (h("0123456789abcdef"), 0xf089ba18d832c471),
+            (h("0123456789abcdefg"), 0x87dd54d0bffb2b1c),
+            (
+                h("the quick brown fox jumps over the lazy dog"),
+                0x4886ce6aa227e011,
+            ),
+            (h(&&long[..33]), 0x7712f35a6e94c075),
+            (h(&long[..64]), 0xb880cb5a4be4c893),
+            (h(&long[..65]), 0xebdaf20c0dab2bb6),
+            (h(&long[..]), 0x682c9c735c60245a),
+            (h(&String::from("abc")), 0x3d9cc0d9b2dad4f6),
+            (h(&String::new()), 0xce40d8881d5fde0f),
+            (h(&&"abc"), 0x3d9cc0d9b2dad4f6),
+            (h(String::from("abc")), 0x9930001bb3ad783c),
+            (h(String::from("abcdefghijk")), 0x42c0890c6b67f16e),
+            (h(String::new()), 0x07c457690fd8c371),
+            (h(&b"bytes"[..]), 0x95a157ad86f61b0c),
+            (h(&vec![1u8, 2, 3]), 0x00522eb99b0e94f1),
+            (h(vec![1u8, 2, 3]), 0xc481aa2147f27622),
+            (h(vec![9u8; 20]), 0x5af33ec254ea3a61),
+            (h(&vec![1u32, 2]), 0xdf34952d5c39393c),
+            (h(&(String::from("k"), 1i64)), 0xdf0f3a41d716ae9f),
+            (h(&[0u8; 0][..]), 0x77f78583cce91370),
+        ];
+        for (i, (got, expected)) in cases.into_iter().enumerate() {
+            assert_eq!(got, expected, "case {i}: {got:#018x} != {expected:#018x}");
+        }
+    }
+
+    /// Compares with the `ahash` 0.8.12 dev-dependency when this build uses the same `ahash`
+    /// algorithm: no AES. Its integer shortcuts exist on nightly only, so integers are
+    /// compared only when `ahash` takes them.
+    #[test]
+    fn test_matches_ahash_0_8_12() {
+        use core::hash::BuildHasher;
+        if cfg!(any(target_feature = "aes", target_endian = "big")) {
+            return;
+        }
+        let seed = ahash::RandomState::with_seeds(
+            super::SEEDS[0],
+            super::SEEDS[1],
+            super::SEEDS[2],
+            super::SEEDS[3],
+        );
+        let generic = |x: &u64| {
+            let mut hasher = seed.build_hasher();
+            core::hash::Hash::hash(&x, &mut hasher);
+            core::hash::Hasher::finish(&hasher)
+        };
+        let specialized = seed.hash_one(&42u64) != generic(&42u64);
+
+        let mut x = 0x9E37_79B9_7F4A_7C15_u64;
+        for len in 0..300 {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let bytes: Vec<u8> = (0..len).map(|i| (x >> (i % 8 * 8)) as u8).collect();
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            assert_eq!(h(&bytes), seed.hash_one(&bytes), "len {len}");
+            assert_eq!(h(&bytes[..]), seed.hash_one(&bytes[..]), "len {len}");
+            assert_eq!(h(text.as_str()), seed.hash_one(text.as_str()), "len {len}");
+            assert_eq!(h(&text), seed.hash_one(&text), "len {len}");
+            assert_eq!(h(&(x, &text)), seed.hash_one(&(x, &text)), "len {len}");
+            assert_eq!(h(&Some(x)), seed.hash_one(&Some(x)));
+            assert_eq!(h(&&x), seed.hash_one(&&x));
+            if specialized {
+                assert_eq!(h(&x), seed.hash_one(&x));
+                assert_eq!(h(&(x as i32)), seed.hash_one(&(x as i32)));
+                assert_eq!(h(&(x as u8)), seed.hash_one(&(x as u8)));
+                assert_eq!(
+                    h(&((x as u128) << 64 | 7)),
+                    seed.hash_one(&((x as u128) << 64 | 7))
+                );
+                assert_eq!(h(&(x as usize)), seed.hash_one(&(x as usize)));
+                assert_eq!(h(text.clone()), seed.hash_one(text.clone()), "len {len}");
+                assert_eq!(h(bytes.clone()), seed.hash_one(bytes.clone()), "len {len}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_add_object_uses_stable_hash() {
+        let mut a = crate::HyperLogLog::<14>::new();
+        let mut b = crate::HyperLogLog::<14>::new();
+        for i in 0..1000u64 {
+            a.add_object(&i);
+            b.add_hash(h(&i));
+            a.add_object("s");
+            b.add_hash(h("s"));
+        }
+        assert!(a == b);
+    }
+}

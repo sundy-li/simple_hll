@@ -164,10 +164,10 @@ impl<const P: usize> HyperLogLog<P> {
         matches!(self.repr, Repr::Sparse(_))
     }
 
-    /// Adds an object to the HyperLogLog.
+    /// Adds an object to the HyperLogLog, hashed with [`StableAHash`](crate::StableAHash).
     /// Though we could pass different types into this method, caller should notice that
     pub fn add_object<T: ?Sized + Hash>(&mut self, obj: &T) {
-        self.add_object_by_hasher::<T, ahash::AHasher>(obj);
+        self.add_object_by_hasher::<T, crate::StableAHash>(obj);
     }
 
     #[inline]

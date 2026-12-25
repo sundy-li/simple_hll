@@ -15,12 +15,13 @@ default = []
 serde_borsh = ["borsh", "serde"]
 
 [dependencies]
-ahash = "0.8"
 serde = { version = "^1.0", features = ["derive"], optional = true}
 borsh = { version = "1.2.1", features = ["derive"], optional = true}
 
 
 [dev-dependencies]
+# Cross-checks `StableAHash`, which freezes this version.
+ahash = { version = "=0.8.12", default-features = false, features = ["std", "no-rng"] }
 # Wire and estimate compatibility tests against the last release.
 simple_hll_005 = { package = "simple_hll", version = "=0.0.5", features = ["serde_borsh"] }
 serde_json = "1.0"

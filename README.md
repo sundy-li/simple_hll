@@ -64,7 +64,11 @@ For `P <= 16` the bytes are the same as in 0.0.5. Before `SparseWide`, sparse sk
 
 ## Hash stability
 
-`add_object` hashes with `ahash` and fixed seeds. `ahash` does not promise the same output across versions, platforms or enabled CPU features (for example AES), so registers built by different builds may not be comparable, and merging them silently overcounts. If sketches are persisted or exchanged between hosts, keep the `ahash` version and build target fixed, or pass a stable hash to `add_hash` / `add_object_by_hasher`.
+`add_object` hashes with `StableAHash`, a frozen copy of the `ahash` 0.8.12 fallback hash with simple_hll's fixed seeds. Earlier versions called `ahash` itself, whose output depends on the build: the AES algorithm replaces the fallback one when the target has the `aes` feature (for example `-C target-cpu=native`), nightly compilers hash integers through a shortcut, and 0.8 patch releases changed string hashes. Registers built by different builds were then not comparable, and merging them silently overcounted.
+
+`StableAHash` gives the hash those versions gave on a 64-bit little-endian target without AES, built with a nightly compiler, which is how Databend ships. It no longer depends on CPU features, the compiler channel, the target or the `ahash` version. Sketches built by other builds of earlier versions (with AES, a stable compiler, or `ahash` newer than 0.8.12) hash differently from it.
+
+The hash still depends on how std's `Hash` impls feed the hasher. They have not changed in practice, and the golden tests in `src/hash.rs` would catch a change. For a hash fully independent of Rust, hash the bytes yourself and call `add_hash`.
 
 ## None-Fixed type
 
