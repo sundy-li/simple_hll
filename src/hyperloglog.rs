@@ -77,15 +77,6 @@ impl<const P: usize> HyperLogLog<P> {
         merge_registers(&mut self.registers, &other.registers);
     }
 
-    /// Raises each register in `sparse` (index, value) to at least that value.
-    pub(crate) fn merge_sparse(&mut self, sparse: &[(u16, u8)]) -> Option<()> {
-        for &(index, value) in sparse {
-            let register = self.registers.get_mut(index as usize)?;
-            *register = (*register).max(value);
-        }
-        Some(())
-    }
-
     /// Get the register histogram (each value in register index into
     /// the histogram
     #[inline]
@@ -156,44 +147,52 @@ impl<const P: usize> HyperLogLog<P> {
 /// instead of relying on loop auto-vectorization, which is disabled when the caller is built
 /// with `opt-level = "s"`/`"z"` (and, under LTO, a per-crate `opt-level` override does not
 /// bring it back). The scalar loop is about 20x slower in that setting.
+// `chunks_exact` instead of `as_chunks` keeps this building on Rust < 1.88.
+#[allow(clippy::chunks_exact_to_as_chunks)]
 pub(crate) fn merge_registers(dst: &mut [u8], src: &[u8]) {
+    debug_assert_eq!(dst.len(), src.len(), "register counts differ");
     let len = dst.len().min(src.len());
-    let (dst_chunks, dst_tail) = dst[..len].as_chunks_mut::<16>();
-    let (src_chunks, src_tail) = src[..len].as_chunks::<16>();
-    merge_registers_simd(dst_chunks, src_chunks);
-    for (d, s) in dst_tail.iter_mut().zip(src_tail) {
+    let (dst, src) = (&mut dst[..len], &src[..len]);
+    let simd_len = len - len % 16;
+    for (d, s) in dst[..simd_len]
+        .chunks_exact_mut(16)
+        .zip(src[..simd_len].chunks_exact(16))
+    {
+        max_16(d, s);
+    }
+    for (d, s) in dst[simd_len..].iter_mut().zip(&src[simd_len..]) {
         *d = (*d).max(*s);
     }
 }
 
+/// `d = max(d, s)` per byte; both slices are exactly 16 bytes.
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-#[inline]
-fn merge_registers_simd(dst: &mut [[u8; 16]], src: &[[u8; 16]]) {
+#[inline(always)]
+fn max_16(d: &mut [u8], s: &[u8]) {
     use core::arch::x86_64::{_mm_loadu_si128, _mm_max_epu8, _mm_storeu_si128};
-    for (d, s) in dst.iter_mut().zip(src) {
-        // SAFETY: SSE2 is enabled (cfg above); both pointers address 16 readable/writable
-        // bytes, and the loads/stores are unaligned.
-        unsafe {
-            let max = _mm_max_epu8(
-                _mm_loadu_si128(d.as_ptr().cast()),
-                _mm_loadu_si128(s.as_ptr().cast()),
-            );
-            _mm_storeu_si128(d.as_mut_ptr().cast(), max);
-        }
+    assert!(d.len() == 16 && s.len() == 16);
+    // SAFETY: SSE2 is enabled (cfg above); both pointers address 16 readable/writable bytes
+    // (asserted above), and the loads/stores are unaligned.
+    unsafe {
+        let max = _mm_max_epu8(
+            _mm_loadu_si128(d.as_ptr().cast()),
+            _mm_loadu_si128(s.as_ptr().cast()),
+        );
+        _mm_storeu_si128(d.as_mut_ptr().cast(), max);
     }
 }
 
+/// `d = max(d, s)` per byte; both slices are exactly 16 bytes.
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-#[inline]
-fn merge_registers_simd(dst: &mut [[u8; 16]], src: &[[u8; 16]]) {
+#[inline(always)]
+fn max_16(d: &mut [u8], s: &[u8]) {
     use core::arch::aarch64::{vld1q_u8, vmaxq_u8, vst1q_u8};
-    for (d, s) in dst.iter_mut().zip(src) {
-        // SAFETY: NEON is enabled (cfg above); both pointers address 16 readable/writable
-        // bytes.
-        unsafe {
-            let max = vmaxq_u8(vld1q_u8(d.as_ptr()), vld1q_u8(s.as_ptr()));
-            vst1q_u8(d.as_mut_ptr(), max);
-        }
+    assert!(d.len() == 16 && s.len() == 16);
+    // SAFETY: NEON is enabled (cfg above); both pointers address 16 readable/writable bytes
+    // (asserted above).
+    unsafe {
+        let max = vmaxq_u8(vld1q_u8(d.as_ptr()), vld1q_u8(s.as_ptr()));
+        vst1q_u8(d.as_mut_ptr(), max);
     }
 }
 
@@ -201,12 +200,11 @@ fn merge_registers_simd(dst: &mut [[u8; 16]], src: &[[u8; 16]]) {
     all(target_arch = "x86_64", target_feature = "sse2"),
     all(target_arch = "aarch64", target_feature = "neon")
 )))]
-#[inline]
-fn merge_registers_simd(dst: &mut [[u8; 16]], src: &[[u8; 16]]) {
-    for (d, s) in dst.iter_mut().zip(src) {
-        for (d, s) in d.iter_mut().zip(s) {
-            *d = (*d).max(*s);
-        }
+/// `d = max(d, s)` per byte; both slices are exactly 16 bytes.
+#[inline(always)]
+fn max_16(d: &mut [u8], s: &[u8]) {
+    for (d, s) in d.iter_mut().zip(s) {
+        *d = (*d).max(*s);
     }
 }
 

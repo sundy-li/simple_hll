@@ -104,19 +104,39 @@ impl<const P: usize> HyperLogLog<P> {
         &mut self,
         reader: &mut R,
     ) -> std::io::Result<()> {
-        let applied = match borsh::BorshDeserialize::deserialize_reader(reader)? {
-            HyperLogLogVariant::Empty => Some(()),
+        match borsh::BorshDeserialize::deserialize_reader(reader)? {
+            HyperLogLogVariant::Empty => Ok(()),
             HyperLogLogVariant::Sparse { data } => self.merge_sparse(&data),
-            HyperLogLogVariant::Full(registers) => (registers.len() == Self::number_registers())
-                .then(|| crate::hyperloglog::merge_registers(&mut self.registers, &registers)),
-        };
-        applied.ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("register index or count out of range for P = {P}"),
-            )
-        })
+            HyperLogLogVariant::Full(registers) => {
+                if registers.len() != Self::number_registers() {
+                    return Err(invalid_data(format!(
+                        "full HyperLogLog has {} registers, expected {} for P = {P}",
+                        registers.len(),
+                        Self::number_registers()
+                    )));
+                }
+                crate::hyperloglog::merge_registers(&mut self.registers, &registers);
+                Ok(())
+            }
+        }
     }
+
+    /// Raises each register in `sparse` (index, value) to at least that value.
+    fn merge_sparse(&mut self, sparse: &[(u16, u8)]) -> std::io::Result<()> {
+        for &(index, value) in sparse {
+            let Some(register) = self.registers.get_mut(index as usize) else {
+                return Err(invalid_data(format!(
+                    "sparse HyperLogLog register index {index} out of range for P = {P}"
+                )));
+            };
+            *register = (*register).max(value);
+        }
+        Ok(())
+    }
+}
+
+fn invalid_data(message: String) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, message)
 }
 
 #[cfg(test)]
@@ -182,11 +202,18 @@ mod tests {
         large.add_hash(u64::MAX);
         // Sparse entry with register index >= 2^4.
         let bytes = borsh_bytes(&large);
-        assert!(small.merge_borsh_reader(&mut bytes.as_slice()).is_err());
+        let err = small.merge_borsh_reader(&mut bytes.as_slice()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("register index 16383"), "{err}");
         // Full register array of the wrong length.
         let full = HyperLogLog::<P>::with_registers(vec![1; 1 << P]);
         let bytes = borsh_bytes(&full);
-        assert!(small.merge_borsh_reader(&mut bytes.as_slice()).is_err());
+        let err = small.merge_borsh_reader(&mut bytes.as_slice()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string().contains("has 16384 registers, expected 16"),
+            "{err}"
+        );
     }
 
     fn json_serde_equal<T>(t: &T)
