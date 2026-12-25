@@ -14,17 +14,14 @@ rust-version = "1.80"
 [features]
 default = []
 serde_borsh = ["borsh", "serde"]
-# `impl Hasher for ahash::AHasher`, the build-dependent hash `add_object` used up to 0.0.5.
-legacy-ahash = ["dep:ahash"]
 
 [dependencies]
-ahash = { version = "0.8", optional = true }
 serde = { version = "^1.0", features = ["derive"], optional = true}
 borsh = { version = "1.2.1", features = ["derive"], optional = true}
 
 
 [dev-dependencies]
-# Cross-checks `FrozenAHash` and `FrozenAHashNightly`, which freeze this version.
+# Cross-checks `FrozenAHash`, which freezes this version.
 ahash = { version = "=0.8.12", default-features = false, features = ["std", "no-rng"] }
 # Wire and estimate compatibility tests against the last release.
 simple_hll_005 = { package = "simple_hll", version = "=0.0.5", features = ["serde_borsh"] }

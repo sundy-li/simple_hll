@@ -164,15 +164,12 @@ impl<const P: usize> HyperLogLog<P> {
         matches!(self.repr, Repr::Sparse(_))
     }
 
-    /// Adds an object to the HyperLogLog, hashed with [`FrozenAHash`](crate::FrozenAHash), or
-    /// with [`FrozenAHashNightly`](crate::FrozenAHashNightly) when this crate is compiled with
-    /// a nightly (or dev) compiler. Either way it hashes as simple_hll 0.0.5 did on that
-    /// compiler channel with `ahash` 0.8.12 and no `aes` target feature.
+    /// Adds an object to the HyperLogLog, hashed with [`FrozenAHash`](crate::FrozenAHash).
     ///
-    /// To hash the same way whatever the compiler channel, use
-    /// [`add_object_by_hasher`](Self::add_object_by_hasher).
+    /// Its hash follows the compiler channel, so it matches simple_hll 0.0.5 when that was built
+    /// on the same channel with `ahash` 0.8.12 and no `aes` target feature.
     pub fn add_object<T: ?Sized + Hash>(&mut self, obj: &T) {
-        self.add_object_by_hasher::<T, crate::hash::DefaultAHash>(obj);
+        self.add_object_by_hasher::<T, crate::FrozenAHash>(obj);
     }
 
     /// Adds an object to the HyperLogLog, hashed with `H`.

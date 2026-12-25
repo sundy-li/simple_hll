@@ -64,29 +64,13 @@ For `P <= 16` the bytes are the same as in 0.0.5. Before `SparseWide`, sparse sk
 
 ## Hash stability
 
-Up to 0.0.5, `add_object` called `ahash` with fixed seeds. Its output depends on the build: the AES algorithm replaces the fallback one when the target has the `aes` feature (for example `-C target-cpu=native`), nightly compilers hash integers and owned `String` / `Vec<u8>` through shortcuts, and 0.8 patch releases changed string hashes. Registers built by different builds were not comparable, and merging them silently overcounted.
+Up to 0.0.5, `add_object` called `ahash` with fixed seeds. Its output depended on the build: the AES algorithm replaced the fallback one when the target had the `aes` feature (for example `-C target-cpu=native`), nightly compilers hashed integers and owned `String` / `Vec<u8>` through shortcuts, and 0.8 patch releases changed string hashes. Registers built by different builds were not comparable, and merging them silently overcounted.
 
-From 0.0.6 the hash is a frozen copy of the `ahash` 0.8.12 fallback hash, so it no longer depends on target features, the target or the `ahash` version. `add_object` picks the variant that matches the compiler channel it is built with (`build.rs` detects it the same way `ahash` does), so sketches built by 0.0.5 with `ahash` 0.8.12 and no AES stay comparable when 0.0.6 is built the same way:
+From 0.0.6, `add_object` hashes with `FrozenAHash`, a frozen copy of the `ahash` 0.8.12 fallback hash with the same fixed seeds. It follows the compiler channel, detected at build time (`build.rs`): on stable it hashes as 0.0.5 built with stable did, on nightly as 0.0.5 built with nightly did (as Databend builds), and every other input hashes the same on both. It does not depend on target features, the target or the `ahash` version.
 
-| Sketches written by simple_hll ≤ 0.0.5 built with | Hash in 0.0.6 |
-|---|---|
-| a stable compiler, no AES, `ahash` 0.8.12 | `FrozenAHash`, used by `add_object` in a stable build |
-| a nightly compiler, no AES, `ahash` 0.8.12 (as Databend builds) | `FrozenAHashNightly`, used by `add_object` in a nightly build |
-| AES, or another `ahash` version | `ahash::AHasher` with the `legacy-ahash` feature, in the same build as before |
-| none, a new sketch | whichever matches the compiler channel of the build |
+So sketches written by 0.0.5 with `ahash` 0.8.12, no `aes` target feature, and the same compiler channel as the 0.0.6 build stay comparable. Sketches from other 0.0.5 builds (with `aes`, another `ahash` version, or the other compiler channel) will not merge correctly. For full control, hash values yourself and call `add_hash`.
 
-The two frozen hashes differ only for integers (and references to them) and for `String` / `Vec<u8>` passed by value; `&str`, `&String`, tuples and other types hash the same. Both are always available, so to share sketches between stable and nightly builds, pin one with `add_object_by_hasher`:
-
-```rust
-use simple_hll::{FrozenAHash, HyperLogLog};
-
-let mut hll = HyperLogLog::<14>::new();
-hll.add_object_by_hasher::<_, FrozenAHash>(&42u64);
-```
-
-`legacy-ahash` keeps the old build-dependent hash, so it only matches sketches written by a build with the same `ahash` version and target features.
-
-The hashes still depend on how std's `Hash` impls feed the hasher. They have not changed in practice, and the golden tests in `src/hash.rs` would catch a change. For a hash fully independent of Rust, hash the bytes yourself and call `add_hash`.
+The hash still depends on how std's `Hash` impls feed the hasher. They have not changed in practice, and the golden tests in `src/hash.rs` would catch a change.
 
 ## None-Fixed type
 

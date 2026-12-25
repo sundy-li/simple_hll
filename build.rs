@@ -1,10 +1,10 @@
 //! Picks the default hash of `HyperLogLog::add_object` from the compiler channel.
 //!
 //! simple_hll 0.0.5 left `add_object` hashing to `ahash` 0.8.12, which takes integer (and owned
-//! `String` / `Vec<u8>`) shortcuts on nightly compilers only. `add_object` keeps that split so
-//! sketches written by 0.0.5 stay comparable: `FrozenAHashNightly` on a nightly or dev compiler,
-//! `FrozenAHash` otherwise. Unlike 0.0.5, the frozen hashes do not depend on the `ahash` version
-//! or on the target features.
+//! `String` / `Vec<u8>`) shortcuts on nightly compilers only. `FrozenAHash` keeps that split so
+//! sketches written by 0.0.5 stay comparable on the same compiler channel: it takes the
+//! shortcuts on a nightly or dev compiler and the generic path otherwise. It does not depend on
+//! the `ahash` version or on the target features.
 //!
 //! The decision mirrors `ahash` 0.8.12's build script, which enables its shortcuts when
 //! `version_check::supports_feature("specialize")` holds: the compiler channel is nightly or

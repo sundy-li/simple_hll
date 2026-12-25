@@ -1,16 +1,15 @@
-//! Frozen copies of the `ahash` 0.8.12 hash that `add_object` used up to simple_hll 0.0.5.
+//! The hash of `HyperLogLog::add_object`, frozen.
 //!
-//! 0.0.5's output therefore depended on the build: `ahash` uses an AES algorithm when the target
-//! has the `aes` feature (`-C target-cpu=native` on most x86 machines), a "fallback" one
-//! otherwise, shortcuts for integers and owned `String` / `Vec<u8>` on nightly compilers, and
-//! its output changed between 0.8 patch releases. So the same value hashed with the same fixed
-//! seeds gave different registers in different builds, and merging them silently overcounted.
+//! Up to simple_hll 0.0.5, `add_object` called `ahash` with fixed seeds. Its output depended
+//! on the build: an AES algorithm when the target had the `aes` feature (`-C target-cpu=native`
+//! on most x86 machines), shortcuts for integers and owned `String` / `Vec<u8>` on nightly
+//! compilers, and changes between 0.8 patch releases. Registers built by different builds were
+//! not comparable, and merging them silently overcounted.
 //!
-//! [`FrozenAHash`] reproduces the fallback hash as a stable compiler built it, and
-//! [`FrozenAHashNightly`] as a nightly compiler built it. Neither depends on the target
-//! features or the `ahash` version. `add_object` picks one from the compiler channel at build
-//! time (see `build.rs`), so it hashes as 0.0.5 did on that channel; pass either hash to
-//! `add_object_by_hasher` to pin one independent of the channel.
+//! [`FrozenAHash`] reproduces the `ahash` 0.8.12 hash without the target features or the
+//! `ahash` version. It follows the compiler channel (see `build.rs`), so it hashes as 0.0.5 did
+//! when built on the same channel: stable or nightly. Sketches written by 0.0.5 builds with the
+//! `aes` feature, another `ahash` version, or the other compiler channel will not match.
 //!
 //! The code is a minimal copy of `ahash` 0.8.12 (`fallback_hash.rs`, `specialize.rs`,
 //! `random_state.rs`, `operations.rs`), Copyright (c) 2018 Tom Kaitchuck, licensed under
@@ -38,16 +37,18 @@ const PI2: [u64; 4] = [
 const MULTIPLE: u64 = 6364136223846793005;
 const ROT: u32 = 23;
 
-/// The hash simple_hll 0.0.5 gave when built with a **stable** compiler, and the default of
-/// `HyperLogLog::add_object` unless the crate is compiled with a nightly (or dev) compiler.
+/// The default hash of `HyperLogLog::add_object`: a frozen copy of the `ahash` 0.8.12 fallback
+/// hash with simple_hll's fixed seeds.
 ///
-/// That is `ahash` 0.8.12 `RandomState::with_seeds(..).hash_one(x)` with simple_hll's fixed
-/// seeds, on a 64-bit little-endian target without the `aes` target feature. Its output does
-/// not depend on the build: any compiler channel, target features or target.
+/// It follows the compiler channel it is built with: on a nightly (or dev) compiler it hashes
+/// as 0.0.5 did there, with `ahash` 0.8.12's shortcuts for integers (and references to them)
+/// and owned `String` / `Vec<u8>`; on a stable compiler it hashes as 0.0.5 did there. Every
+/// other input hashes the same on both channels. The output does not depend on the target
+/// features, the target or the `ahash` version.
 ///
-/// It differs from [`FrozenAHashNightly`] only for integers (and references to them) and for
-/// `String` / `Vec<u8>` passed by value. Pass it to `HyperLogLog::add_object_by_hasher` to get
-/// this hash on a nightly compiler too.
+/// On a 64-bit little-endian target without the `aes` feature this matches `ahash` 0.8.12
+/// `RandomState::with_seeds(..).hash_one(x)` of the same compiler channel. The compiler
+/// channel is detected at build time by `build.rs`.
 ///
 /// Like any hash fed through [`Hash`], the output also depends on how std's `Hash` impls feed
 /// the hasher. They have not changed in practice; this crate's golden tests would catch it.
@@ -57,57 +58,41 @@ pub struct FrozenAHash;
 impl crate::Hasher for FrozenAHash {
     #[inline]
     fn hll_hash<T: Hash>(x: T) -> u64 {
-        let mut state = State::new();
-        x.hash(&mut state);
-        state.finish()
-    }
-}
-
-/// The hash simple_hll 0.0.5 gave when built with a **nightly** compiler (as Databend builds
-/// it), and the default of `HyperLogLog::add_object` when the crate is compiled with a nightly
-/// (or dev) compiler.
-///
-/// Same as [`FrozenAHash`], plus the shortcuts that `ahash` 0.8.12's nightly-only
-/// specialization takes: integers (`u8` to `u128`, `i8` to `i128`, `usize`, `isize`, and
-/// references to them) finish without the final rotation, and `String` / `Vec<u8>` passed by
-/// value hash only their bytes. Every other input hashes as with [`FrozenAHash`], for example
-/// `&str`, `&String`, tuples and `&&u64`.
-///
-/// Its output does not depend on the build either, so it also works with a stable compiler:
-/// pass it to `HyperLogLog::add_object_by_hasher`.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct FrozenAHashNightly;
-
-impl crate::Hasher for FrozenAHashNightly {
-    #[inline]
-    fn hll_hash<T: Hash>(x: T) -> u64 {
-        let mut state = State::new();
-        match Shortcut::of::<T>() {
-            Shortcut::None => {
-                x.hash(&mut state);
-                state.finish()
-            }
-            // `ahash` hashes these with `AHasherU64` / `AHasherFixed`, which update the state
-            // as `AHasher` does, but finish without the final rotation.
-            Shortcut::Fixed => {
-                x.hash(&mut state);
-                state.short_finish()
-            }
-            Shortcut::Str => {
-                let mut state = StrState(state);
-                x.hash(&mut state);
-                state.0.finish()
-            }
+        // `cfg!` is a constant: the unused branch is eliminated.
+        if cfg!(simple_hll_nightly) {
+            nightly_hash(x)
+        } else {
+            stable_hash(x)
         }
     }
 }
 
-/// The default hash of `HyperLogLog::add_object`, selected by `build.rs` from the compiler
-/// channel: [`FrozenAHashNightly`] on a nightly or dev compiler, [`FrozenAHash`] otherwise.
-#[cfg(simple_hll_nightly)]
-pub(crate) type DefaultAHash = FrozenAHashNightly;
-#[cfg(not(simple_hll_nightly))]
-pub(crate) type DefaultAHash = FrozenAHash;
+fn stable_hash<T: Hash>(x: T) -> u64 {
+    let mut state = State::new();
+    x.hash(&mut state);
+    state.finish()
+}
+
+fn nightly_hash<T: Hash>(x: T) -> u64 {
+    let mut state = State::new();
+    match Shortcut::of::<T>() {
+        Shortcut::None => {
+            x.hash(&mut state);
+            state.finish()
+        }
+        // `ahash` hashes these with `AHasherU64` / `AHasherFixed`, which update the state
+        // as `AHasher` does, but finish without the final rotation.
+        Shortcut::Fixed => {
+            x.hash(&mut state);
+            state.short_finish()
+        }
+        Shortcut::Str => {
+            let mut state = StrState(state);
+            x.hash(&mut state);
+            state.0.finish()
+        }
+    }
+}
 
 /// The types `ahash`'s nightly-only specialization (`specialize.rs`) hashes differently.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -305,15 +290,15 @@ impl core::hash::Hasher for StrState {
 // `&x` and `x` take different `ahash` paths, so the borrows are the point.
 #[allow(clippy::needless_borrows_for_generic_args, clippy::needless_borrow)]
 mod tests {
-    use super::{FrozenAHash, FrozenAHashNightly};
+    use super::{nightly_hash, stable_hash, FrozenAHash};
     use crate::Hasher;
 
     fn s<T: core::hash::Hash>(x: T) -> u64 {
-        FrozenAHash::hll_hash(x)
+        stable_hash(x)
     }
 
     fn n<T: core::hash::Hash>(x: T) -> u64 {
-        FrozenAHashNightly::hll_hash(x)
+        nightly_hash(x)
     }
 
     /// `input => stable, nightly`: `ahash` 0.8.12 `RandomState::with_seeds(SEEDS).hash_one(input)`
@@ -322,8 +307,8 @@ mod tests {
     macro_rules! check_golden {
         ($($input:expr => $stable:literal, $nightly:literal;)*) => {{
             $(
-                assert_eq!(s($input), $stable, "FrozenAHash({})", stringify!($input));
-                assert_eq!(n($input), $nightly, "FrozenAHashNightly({})", stringify!($input));
+                assert_eq!(s($input), $stable, "stable({})", stringify!($input));
+                assert_eq!(n($input), $nightly, "nightly({})", stringify!($input));
             )*
         }};
     }
@@ -492,11 +477,10 @@ mod tests {
     }
 
     #[test]
-    fn test_add_object_uses_channel_hash() {
+    fn test_add_object_uses_frozen_a_hash() {
         let mut a = crate::HyperLogLog::<14>::new();
         let mut b = crate::HyperLogLog::<14>::new();
         let mut c = crate::HyperLogLog::<14>::new();
-        let mut d = crate::HyperLogLog::<14>::new();
         for i in 0..1000u64 {
             a.add_object(&i);
             if cfg!(simple_hll_nightly) {
@@ -504,21 +488,20 @@ mod tests {
             } else {
                 b.add_hash(s(&i));
             }
-            // `&str` hashes the same under both.
+            c.add_object_by_hasher::<_, FrozenAHash>(&i);
+            // `&str` hashes the same on both channels.
             a.add_object("s");
             b.add_hash(s("s"));
-            c.add_object_by_hasher::<_, FrozenAHashNightly>(&i);
-            d.add_hash(n(&i));
-            c.add_object_by_hasher::<_, FrozenAHashNightly>("s");
-            d.add_hash(n("s"));
+            c.add_object("s");
         }
         assert!(a == b);
-        assert!(c == d);
-        if cfg!(simple_hll_nightly) {
-            assert!(a == c, "a nightly build hashes with FrozenAHashNightly");
+        assert!(a == c);
+        let by_channel = if cfg!(simple_hll_nightly) {
+            n(&42u64)
         } else {
-            assert!(a != c, "a stable build hashes with FrozenAHash");
-        }
+            s(&42u64)
+        };
+        assert_eq!(FrozenAHash::hll_hash(&42u64), by_channel);
     }
 
     /// Without AES, `add_object` hashes as 0.0.5 did in this build: same compiler, and `ahash`
@@ -535,22 +518,6 @@ mod tests {
             old.add_object(&i);
             new.add_object("s");
             old.add_object("s");
-        }
-        assert_eq!(&new.get_registers()[..], old.get_registers());
-    }
-
-    /// `legacy-ahash` hashes exactly as 0.0.5 did in the same build, AES or not.
-    #[cfg(feature = "legacy-ahash")]
-    #[test]
-    fn test_legacy_ahash_matches_0_0_5() {
-        let mut new = crate::HyperLogLog::<14>::new();
-        let mut old = simple_hll_005::HyperLogLog::<14>::new();
-        for i in 0..1000u64 {
-            new.add_object_by_hasher::<_, ahash::AHasher>(&i);
-            old.add_object(&i);
-            let text = format!("value-{i}");
-            new.add_object_by_hasher::<_, ahash::AHasher>(text.as_str());
-            old.add_object(text.as_str());
         }
         assert_eq!(&new.get_registers()[..], old.get_registers());
     }
