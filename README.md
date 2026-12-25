@@ -21,6 +21,26 @@ println!("cardinality: {}", hll.count());
 ```
 
 
+## Sparse and dense representation
+
+A new `HyperLogLog` stores only its non-zero registers, in a small hash table of 4-byte entries. It switches to the dense `2^P`-byte register array once the table would take more than half of that: at `P = 14`, a sketch of 10 distinct values takes 64 bytes, one of 1,000 takes 8 KiB, and larger ones take 16 KiB. Both forms hold the same registers, so the representation never changes `count()`, equality or the serialized bytes; it only saves memory and time when many sketches stay small, as in `GROUP BY` with many groups.
+
+## Error bounds
+
+`estimate()` is the unrounded `count()`. `lower_bound(k)` and `upper_bound(k)` give the range `k` standard errors (`error_rate()`, `1.04 / sqrt(2^P)`) around it, so `k = 2.0` covers about 95% of cases. The lower bound is never below the number of non-zero registers.
+
+## Merging precisions
+
+`merge` also accepts a sketch of a higher precision and folds its registers down, giving the same sketch as hashing the values at the lower precision:
+
+```rust
+let mut fine = HyperLogLog::<16>::new();
+let mut coarse = HyperLogLog::<14>::new();
+coarse.merge(&fine);
+```
+
+Merging a lower precision into a higher one does not compile.
+
 ## Serde
 `simple_hll` supports serde and borsh with feature `serde_borsh` enabled, so you can serialize and deserialize the HyperLogLog instance.
 
@@ -35,8 +55,16 @@ enum HyperLogLogVariant<const P: usize> {
     Empty,
     Sparse { data: Vec<(u16, u8)> },
     Full(Vec<u8>),
+    // P > 16 only: register indexes do not fit in u16.
+    SparseWide { data: Vec<(u32, u8)> },
 }
 ```
+
+For `P <= 16` the bytes are the same as in 0.0.5. Before `SparseWide`, sparse sketches with `P = 17` or `18` truncated their register indexes to `u16`; such data cannot be repaired. Deserialization and `merge_borsh_reader` return an error, instead of panicking, for a register index, register value or register count out of range for `P`. `merge_borsh_reader` checks a sparse input before applying it, so the sketch is unchanged on that error. A full input has its register count checked first, but its register values only while it is merged, so after a value error the sketch may hold invalid registers and should be discarded.
+
+## Hash stability
+
+`add_object` hashes with `ahash` and fixed seeds. `ahash` does not promise the same output across versions, platforms or enabled CPU features (for example AES), so registers built by different builds may not be comparable, and merging them silently overcounts. If sketches are persisted or exchanged between hosts, keep the `ahash` version and build target fixed, or pass a stable hash to `add_hash` / `add_object_by_hasher`.
 
 ## None-Fixed type
 

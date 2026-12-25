@@ -1,4 +1,5 @@
 mod hyperloglog;
+mod sparse;
 
 #[cfg(feature = "serde_borsh")]
 mod serde;

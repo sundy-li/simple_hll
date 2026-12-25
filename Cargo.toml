@@ -21,5 +21,7 @@ borsh = { version = "1.2.1", features = ["derive"], optional = true}
 
 
 [dev-dependencies]
+# Wire and estimate compatibility tests against the last release.
+simple_hll_005 = { package = "simple_hll", version = "=0.0.5", features = ["serde_borsh"] }
 serde_json = "1.0"
 xxhash-rust = {version = "0.8.0", features  = ["xxh3"] }
