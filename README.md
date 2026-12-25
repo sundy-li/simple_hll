@@ -66,22 +66,22 @@ For `P <= 16` the bytes are the same as in 0.0.5. Before `SparseWide`, sparse sk
 
 Up to 0.0.5, `add_object` called `ahash` with fixed seeds. Its output depends on the build: the AES algorithm replaces the fallback one when the target has the `aes` feature (for example `-C target-cpu=native`), nightly compilers hash integers and owned `String` / `Vec<u8>` through shortcuts, and 0.8 patch releases changed string hashes. Registers built by different builds were not comparable, and merging them silently overcounted.
 
-From 0.0.6 the hash is a frozen copy of the `ahash` 0.8.12 fallback hash, so it no longer depends on the compiler channel, target features, target or `ahash` version. Earlier sketches were built by one of several hashes, so pick the one that matches how they were built:
+From 0.0.6 the hash is a frozen copy of the `ahash` 0.8.12 fallback hash, so it no longer depends on target features, the target or the `ahash` version. `add_object` picks the variant that matches the compiler channel it is built with (`build.rs` detects it the same way `ahash` does), so sketches built by 0.0.5 with `ahash` 0.8.12 and no AES stay comparable when 0.0.6 is built the same way:
 
 | Sketches written by simple_hll ≤ 0.0.5 built with | Hash in 0.0.6 |
 |---|---|
-| a stable compiler, no AES, `ahash` 0.8.12 | `FrozenAHash`, the default of `add_object` |
-| a nightly compiler, no AES, `ahash` 0.8.12 (as Databend builds) | `FrozenAHashNightly` |
+| a stable compiler, no AES, `ahash` 0.8.12 | `FrozenAHash`, used by `add_object` in a stable build |
+| a nightly compiler, no AES, `ahash` 0.8.12 (as Databend builds) | `FrozenAHashNightly`, used by `add_object` in a nightly build |
 | AES, or another `ahash` version | `ahash::AHasher` with the `legacy-ahash` feature, in the same build as before |
-| none, a new sketch | `FrozenAHash` |
+| none, a new sketch | whichever matches the compiler channel of the build |
 
-The two frozen hashes differ only for integers (and references to them) and for `String` / `Vec<u8>` passed by value; `&str`, `&String`, tuples and other types hash the same. A non-default hash goes through `add_object_by_hasher`:
+The two frozen hashes differ only for integers (and references to them) and for `String` / `Vec<u8>` passed by value; `&str`, `&String`, tuples and other types hash the same. Both are always available, so to share sketches between stable and nightly builds, pin one with `add_object_by_hasher`:
 
 ```rust
-use simple_hll::{FrozenAHashNightly, HyperLogLog};
+use simple_hll::{FrozenAHash, HyperLogLog};
 
 let mut hll = HyperLogLog::<14>::new();
-hll.add_object_by_hasher::<_, FrozenAHashNightly>(&42u64);
+hll.add_object_by_hasher::<_, FrozenAHash>(&42u64);
 ```
 
 `legacy-ahash` keeps the old build-dependent hash, so it only matches sketches written by a build with the same `ahash` version and target features.
