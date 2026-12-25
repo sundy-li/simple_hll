@@ -24,6 +24,22 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets --workspace -- -D warnings
 
+  compatibility:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install 1.80 nightly --profile minimal
+      - name: Check MSRV with compatible dependencies
+        run: |
+          CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo +stable generate-lockfile
+          cargo +1.80 check --locked --lib --all-features
+      - name: Check nightly hash with and without specialization
+        env:
+          SIMPLE_HLL_TEST_NIGHTLY: '1'
+        run: |
+          cargo +nightly test --locked hash::tests
+          RUSTFLAGS='-Zallow-features=min_specialization' cargo +nightly test --locked hash::tests
+
   build:
     runs-on: ${{ matrix.os }}
     strategy:

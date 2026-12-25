@@ -31,12 +31,14 @@ A new `HyperLogLog` stores only its non-zero registers, in a small hash table of
 
 ## Merging precisions
 
-`merge` also accepts a sketch of a higher precision and folds its registers down, giving the same sketch as hashing the values at the lower precision:
+Use `merge(&other)` for equal precisions, as in 0.0.5. `merge_from` also accepts a higher precision and folds its registers down, giving the same sketch as hashing the values at the lower precision:
 
 ```rust
+use simple_hll::HyperLogLog;
 let mut fine = HyperLogLog::<16>::new();
+fine.add_object("a");
 let mut coarse = HyperLogLog::<14>::new();
-coarse.merge(&fine);
+coarse.merge_from(&fine);
 ```
 
 Merging a lower precision into a higher one does not compile.
@@ -66,11 +68,9 @@ For `P <= 16` the bytes are the same as in 0.0.5. Before `SparseWide`, sparse sk
 
 Up to 0.0.5, `add_object` called `ahash` with fixed seeds. Its output depended on the build: the AES algorithm replaced the fallback one when the target had the `aes` feature (for example `-C target-cpu=native`), nightly compilers hashed integers and owned `String` / `Vec<u8>` through shortcuts, and 0.8 patch releases changed string hashes. Registers built by different builds were not comparable, and merging them silently overcounted.
 
-From 0.0.6, `add_object` hashes with `FrozenAHash`, a frozen copy of the `ahash` 0.8.12 fallback hash with the same fixed seeds. It follows the compiler channel, detected at build time (`build.rs`): on stable it hashes as 0.0.5 built with stable did, on nightly as 0.0.5 built with nightly did (as Databend builds), and every other input hashes the same on both. It does not depend on target features, the target or the `ahash` version.
+From 0.0.6, `add_object` uses `FrozenAHash`. On 64-bit little-endian targets it matches 0.0.5 built with `ahash` 0.8.12, no AES and the same compiler channel under default flags. Neither CPU features nor `-Zallow-features` select the algorithm anymore. Old nightly builds that excluded `specialize` used the stable hash, not the default nightly hash.
 
-So sketches written by 0.0.5 with `ahash` 0.8.12, no `aes` target feature, and the same compiler channel as the 0.0.6 build stay comparable. Sketches from other 0.0.5 builds (with `aes`, another `ahash` version, or the other compiler channel) will not merge correctly. For full control, hash values yourself and call `add_hash`.
-
-The hash still depends on how std's `Hash` impls feed the hasher. They have not changed in practice, and the golden tests in `src/hash.rs` would catch a change.
+**Do not mix stable and nightly integer sketches, even within 0.0.6.** The wire format identifies neither the hash nor the compiler channel. For older builds using AES or other `ahash` releases, verify compatibility before merging or rebuild from source values. Rust's `Hash` input encoding can also vary. For full control use a consistent encoding and hash and pass the result to `add_hash`.
 
 ## None-Fixed type
 

@@ -42,25 +42,20 @@ impl<const P: usize> TryFrom<HyperLogLogVariant> for HyperLogLog<P> {
 
 impl<'a, const P: usize> From<&'a HyperLogLog<P>> for HyperLogLogVariantRef<'a> {
     fn from(hll: &'a HyperLogLog<P>) -> Self {
-        let none_empty_registers = HyperLogLog::<P>::number_registers() - hll.num_empty_registers();
-
-        if none_empty_registers == 0 {
-            HyperLogLogVariantRef::Empty
-        } else if none_empty_registers * 3 <= HyperLogLog::<P>::number_registers() {
-            // If the number of empty registers is larger enough, we can use sparse serialize to reduce the binary size
-            // each register in sparse format will occupy 3 bytes, 2 for register index and 1 for register value.
-            let registers = hll.sorted_registers();
-            if P <= 16 {
-                HyperLogLogVariantRef::Sparse {
-                    data: registers.into_iter().map(|(i, r)| (i as u16, r)).collect(),
-                }
-            } else {
-                HyperLogLogVariantRef::SparseWide {
-                    data: registers.into_iter().map(|(i, r)| (i as u32, r)).collect(),
-                }
+        let len = hll.num_nonzero_registers();
+        // Keep the existing wire threshold and index order, independent of storage.
+        if len == 0 {
+            Self::Empty
+        } else if len * 3 > HyperLogLog::<P>::number_registers() {
+            Self::Full(hll.get_registers())
+        } else if P <= 16 {
+            Self::Sparse {
+                data: hll.sorted_entries(len, |i| i as u16),
             }
         } else {
-            HyperLogLogVariantRef::Full(hll.get_registers())
+            Self::SparseWide {
+                data: hll.sorted_entries(len, |i| i as u32),
+            }
         }
     }
 }
@@ -100,6 +95,22 @@ impl<const P: usize> borsh::BorshDeserialize for HyperLogLog<P> {
 }
 
 impl<const P: usize> HyperLogLog<P> {
+    // Sort packed u32s for sparse sketches. Dense iteration is already in wire order.
+    fn sorted_entries<I>(&self, len: usize, index: impl Fn(usize) -> I) -> Vec<(I, u8)> {
+        if self.is_sparse() {
+            let mut slots = Vec::with_capacity(len);
+            self.for_each_register(|i, r| slots.push(((i as u32) << 8) | u32::from(r)));
+            slots.sort_unstable();
+            return slots
+                .into_iter()
+                .map(|s| (index((s >> 8) as usize), s as u8))
+                .collect();
+        }
+        let mut data = Vec::with_capacity(len);
+        self.for_each_register(|i, r| data.push((index(i), r)));
+        data
+    }
+
     /// Merges a Borsh-serialized [`HyperLogLog`] into this one.
     ///
     /// Equivalent to `self.merge(&HyperLogLog::<P>::deserialize_reader(reader)?)` and consumes

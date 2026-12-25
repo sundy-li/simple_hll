@@ -20,6 +20,21 @@ pub(crate) struct SparseRegisters {
     len: usize,
 }
 
+impl PartialEq for SparseRegisters {
+    fn eq(&self, other: &Self) -> bool {
+        // Equal non-zero lengths guarantee that `other.find` has a table to probe.
+        self.len == other.len
+            && self
+                .slots
+                .iter()
+                .copied()
+                .filter(|&s| s != 0)
+                .all(|slot| other.slots[other.find(slot >> 8)] == slot)
+    }
+}
+
+impl Eq for SparseRegisters {}
+
 impl SparseRegisters {
     /// Number of non-zero registers.
     #[inline]
@@ -119,6 +134,21 @@ impl SparseRegisters {
 #[cfg(test)]
 mod tests {
     use super::SparseRegisters;
+
+    #[test]
+    fn equality_ignores_capacity_and_probe_order() {
+        let mut a = SparseRegisters::default();
+        let mut b = SparseRegisters::default();
+        assert_eq!(a, b);
+        assert!(b.reserve(40, 64));
+        for i in 0..12 {
+            assert!(a.set_max(i, 2, 64));
+            assert!(b.set_max(11 - i, 2, 64));
+        }
+        assert_eq!(a, b);
+        assert!(b.set_max(0, 3, 64));
+        assert_ne!(a, b);
+    }
 
     #[test]
     fn test_set_max_keeps_the_largest_rank() {

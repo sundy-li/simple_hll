@@ -43,12 +43,12 @@ const ROT: u32 = 23;
 /// It follows the compiler channel it is built with: on a nightly (or dev) compiler it hashes
 /// as 0.0.5 did there, with `ahash` 0.8.12's shortcuts for integers (and references to them)
 /// and owned `String` / `Vec<u8>`; on a stable compiler it hashes as 0.0.5 did there. Every
-/// other input hashes the same on both channels. The output does not depend on the target
-/// features, the target or the `ahash` version.
+/// other input uses the same algorithm on both channels. CPU features and `-Zallow-features`
+/// do not select the hash. Do not merge integer sketches built on different channels.
 ///
 /// On a 64-bit little-endian target without the `aes` feature this matches `ahash` 0.8.12
-/// `RandomState::with_seeds(..).hash_one(x)` of the same compiler channel. The compiler
-/// channel is detected at build time by `build.rs`.
+/// `RandomState::with_seeds(..).hash_one(x)` on the same channel with default flags.
+/// Old nightly builds that disabled specialization used the stable algorithm instead.
 ///
 /// Like any hash fed through [`Hash`], the output also depends on how std's `Hash` impls feed
 /// the hasher. They have not changed in practice; this crate's golden tests would catch it.
@@ -76,10 +76,7 @@ fn stable_hash<T: Hash>(x: T) -> u64 {
 fn nightly_hash<T: Hash>(x: T) -> u64 {
     let mut state = State::new();
     match Shortcut::of::<T>() {
-        Shortcut::None => {
-            x.hash(&mut state);
-            state.finish()
-        }
+        Shortcut::None => stable_hash(x),
         // `ahash` hashes these with `AHasherU64` / `AHasherFixed`, which update the state
         // as `AHasher` does, but finish without the final rotation.
         Shortcut::Fixed => {
@@ -402,12 +399,8 @@ mod tests {
             core::hash::Hasher::finish(&hasher)
         };
         let specialized = seed.hash_one(42u64) != generic(&|h| core::hash::Hash::hash(&42u64, h));
-        // `build.rs` reads the compiler channel the same way `ahash`'s build script does.
-        assert_eq!(
-            cfg!(simple_hll_nightly),
-            specialized,
-            "build.rs and ahash disagree on the compiler channel"
-        );
+        // The old crate also checks -Zallow-features. Only its reference output,
+        // not our channel choice, should depend on that flag.
         // What `hash_one` gives on this build, for inputs `ahash` may specialize.
         let channel = |x: u64, frozen_stable: u64, frozen_nightly: u64| {
             assert_eq!(
@@ -496,6 +489,10 @@ mod tests {
         }
         assert!(a == b);
         assert!(a == c);
+        // CI sets this independently of build.rs, including under restricted flags.
+        if std::env::var_os("SIMPLE_HLL_TEST_NIGHTLY").is_some() {
+            assert_eq!(FrozenAHash::hll_hash(&42u64), 0x30f8447ee725e964);
+        }
         let by_channel = if cfg!(simple_hll_nightly) {
             n(&42u64)
         } else {
@@ -504,8 +501,7 @@ mod tests {
         assert_eq!(FrozenAHash::hll_hash(&42u64), by_channel);
     }
 
-    /// Without AES, `add_object` hashes as 0.0.5 did in this build: same compiler, and `ahash`
-    /// 0.8.12 pinned by the dev-dependency.
+    /// Check the old build against its actual algorithm, even on a restricted nightly.
     #[test]
     fn test_add_object_matches_0_0_5_in_this_build() {
         if cfg!(any(target_feature = "aes", target_endian = "big")) {
@@ -513,8 +509,14 @@ mod tests {
         }
         let mut new = crate::HyperLogLog::<14>::new();
         let mut old = simple_hll_005::HyperLogLog::<14>::new();
+        let [a, b, c, d] = super::SEEDS;
+        let legacy_stable = ahash::RandomState::with_seeds(a, b, c, d).hash_one(42u64) == s(42u64);
         for i in 0..1000u64 {
-            new.add_object(&i);
+            if cfg!(simple_hll_nightly) && legacy_stable {
+                new.add_hash(s(&i));
+            } else {
+                new.add_object(&i);
+            }
             old.add_object(&i);
             new.add_object("s");
             old.add_object("s");

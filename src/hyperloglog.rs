@@ -81,9 +81,7 @@ impl<const P: usize> HyperLogLog<P> {
             Repr::Dense(registers) => {
                 // SAFETY: a dense sketch has `2^P` registers and `index < 2^P`.
                 let val = unsafe { registers.get_unchecked_mut(index) };
-                if *val < rank {
-                    *val = rank;
-                }
+                *val = (*val).max(rank);
             }
             Repr::Sparse(_) => self.set_max_sparse(index, rank),
         }
@@ -148,16 +146,6 @@ impl<const P: usize> HyperLogLog<P> {
         }
     }
 
-    /// The non-zero registers as `(index, rank)`, by index.
-    pub(crate) fn sorted_registers(&self) -> Vec<(usize, u8)> {
-        let mut registers = Vec::with_capacity(self.num_nonzero_registers());
-        self.for_each_register(|index, rank| registers.push((index, rank)));
-        if matches!(self.repr, Repr::Sparse(_)) {
-            registers.sort_unstable_by_key(|(index, _)| *index);
-        }
-        registers
-    }
-
     /// Whether the sketch stores only its non-zero registers.
     #[inline]
     pub fn is_sparse(&self) -> bool {
@@ -167,7 +155,7 @@ impl<const P: usize> HyperLogLog<P> {
     /// Adds an object to the HyperLogLog, hashed with [`FrozenAHash`](crate::FrozenAHash).
     ///
     /// Its hash follows the compiler channel, so it matches simple_hll 0.0.5 when that was built
-    /// on the same channel with `ahash` 0.8.12 and no `aes` target feature.
+    /// on the same channel with `ahash` 0.8.12 and default compiler flags.
     pub fn add_object<T: ?Sized + Hash>(&mut self, obj: &T) {
         self.add_object_by_hasher::<T, crate::FrozenAHash>(obj);
     }
@@ -179,7 +167,13 @@ impl<const P: usize> HyperLogLog<P> {
         self.add_hash(hash);
     }
 
-    /// Merges `other` into this sketch.
+    /// Merge equal precisions. Keeping `Self` here lets Rust infer the source precision.
+    #[inline]
+    pub fn merge(&mut self, other: &Self) {
+        self.merge_from(other);
+    }
+
+    /// Merge a sketch of equal or higher precision.
     ///
     /// `other` may have a higher precision `Q >= P`: its registers are folded down to `2^P`,
     /// giving exactly the sketch of precision `P` that the same hashes would have built.
@@ -191,22 +185,25 @@ impl<const P: usize> HyperLogLog<P> {
     /// let mut fine = HyperLogLog::<16>::new();
     /// fine.add_object("a");
     /// let mut coarse = HyperLogLog::<14>::new();
-    /// coarse.merge(&fine);
+    /// coarse.merge_from(&fine);
     /// assert_eq!(coarse.count(), 1);
     /// ```
     ///
     /// ```compile_fail
     /// use simple_hll::HyperLogLog;
     ///
-    /// HyperLogLog::<16>::new().merge(&HyperLogLog::<14>::new());
+    /// HyperLogLog::<16>::new().merge_from(&HyperLogLog::<14>::new());
     /// ```
-    pub fn merge<const Q: usize>(&mut self, other: &HyperLogLog<Q>) {
+    pub fn merge_from<const Q: usize>(&mut self, other: &HyperLogLog<Q>) {
         #[allow(clippy::let_unit_value)]
         let () = AssertFoldable::<P, Q>::OK;
         if Q == P {
             match &other.repr {
                 Repr::Dense(registers) => {
                     merge_registers(self.dense_registers_mut(), registers);
+                }
+                Repr::Sparse(sparse) if matches!(&self.repr, Repr::Sparse(s) if s.len() == 0) => {
+                    self.repr = Repr::Sparse(sparse.clone());
                 }
                 Repr::Sparse(sparse) => {
                     self.reserve_sparse(sparse.len());
@@ -331,7 +328,7 @@ impl<const P: usize> HyperLogLog<P> {
     }
 
     #[inline]
-    fn num_nonzero_registers(&self) -> usize {
+    pub(crate) fn num_nonzero_registers(&self) -> usize {
         match &self.repr {
             Repr::Dense(registers) => registers.iter().filter(|x| **x != 0).count(),
             Repr::Sparse(sparse) => sparse.len(),
@@ -359,7 +356,10 @@ impl<const P: usize> PartialEq for HyperLogLog<P> {
     fn eq(&self, other: &Self) -> bool {
         match (&self.repr, &other.repr) {
             (Repr::Dense(a), Repr::Dense(b)) => a == b,
-            _ => self.sorted_registers() == other.sorted_registers(),
+            (Repr::Sparse(a), Repr::Sparse(b)) => a == b,
+            (Repr::Dense(d), Repr::Sparse(s)) | (Repr::Sparse(s), Repr::Dense(d)) => {
+                s.iter().all(|(i, r)| d[i] == r) && d.iter().filter(|&&r| r != 0).count() == s.len()
+            }
         }
     }
 }
@@ -609,7 +609,7 @@ mod tests {
     #[test]
     fn test_empty_merge() {
         let mut hll = HyperLogLog::<P>::new();
-        hll.merge(&HyperLogLog::<P>::new());
+        hll.merge(&HyperLogLog::new());
         assert_eq!(hll.count(), 0);
     }
 
@@ -782,7 +782,7 @@ mod tests {
             let expected = sketch::<LOW>(3, n);
             for high in [sketch::<HIGH>(3, n), dense_sketch::<HIGH>(3, n)] {
                 let mut got = HyperLogLog::<LOW>::new();
-                got.merge(&high);
+                got.merge_from(&high);
                 assert!(got == expected, "{HIGH} -> {LOW}, n={n}");
             }
         }
