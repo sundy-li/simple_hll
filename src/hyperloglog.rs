@@ -2,8 +2,8 @@
 //!
 //! `hyperloglog` port from [redis's implementation](https://github.com/redis/redis/blob/4930d19e70c391750479951022e207e19111eb55/src/hyperloglog.c)
 //! Some codes are borrowed from:
-//! 1. https://github.com/crepererum/pdatastructs.rs/blob/3997ed50f6b6871c9e53c4c5e0f48f431405fc63/src/hyperloglog.rs
-//! 2. https://github.com/apache/arrow-datafusion/blob/f203d863f5c8bc9f133f6dd9b2e34e57ac3cdddc/datafusion/physical-expr/src/aggregate/hyperloglog.rs
+//! 1. <https://github.com/crepererum/pdatastructs.rs/blob/3997ed50f6b6871c9e53c4c5e0f48f431405fc63/src/hyperloglog.rs>
+//! 2. <https://github.com/apache/arrow-datafusion/blob/f203d863f5c8bc9f133f6dd9b2e34e57ac3cdddc/datafusion/physical-expr/src/aggregate/hyperloglog.rs>
 
 use crate::sparse::SparseRegisters;
 use crate::Hasher;
@@ -164,12 +164,16 @@ impl<const P: usize> HyperLogLog<P> {
         matches!(self.repr, Repr::Sparse(_))
     }
 
-    /// Adds an object to the HyperLogLog, hashed with [`StableAHash`](crate::StableAHash).
-    /// Though we could pass different types into this method, caller should notice that
+    /// Adds an object to the HyperLogLog, hashed with [`FrozenAHash`](crate::FrozenAHash).
+    ///
+    /// Sketches built with simple_hll 0.0.5 or earlier and a nightly compiler need
+    /// [`add_object_by_hasher`](Self::add_object_by_hasher) with
+    /// [`FrozenAHashNightly`](crate::FrozenAHashNightly) instead.
     pub fn add_object<T: ?Sized + Hash>(&mut self, obj: &T) {
-        self.add_object_by_hasher::<T, crate::StableAHash>(obj);
+        self.add_object_by_hasher::<T, crate::FrozenAHash>(obj);
     }
 
+    /// Adds an object to the HyperLogLog, hashed with `H`.
     #[inline]
     pub fn add_object_by_hasher<T: ?Sized + Hash, H: Hasher>(&mut self, obj: &T) {
         let hash = H::hll_hash(obj);

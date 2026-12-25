@@ -64,11 +64,29 @@ For `P <= 16` the bytes are the same as in 0.0.5. Before `SparseWide`, sparse sk
 
 ## Hash stability
 
-`add_object` hashes with `StableAHash`, a frozen copy of the `ahash` 0.8.12 fallback hash with simple_hll's fixed seeds. Earlier versions called `ahash` itself, whose output depends on the build: the AES algorithm replaces the fallback one when the target has the `aes` feature (for example `-C target-cpu=native`), nightly compilers hash integers through a shortcut, and 0.8 patch releases changed string hashes. Registers built by different builds were then not comparable, and merging them silently overcounted.
+Up to 0.0.5, `add_object` called `ahash` with fixed seeds. Its output depends on the build: the AES algorithm replaces the fallback one when the target has the `aes` feature (for example `-C target-cpu=native`), nightly compilers hash integers and owned `String` / `Vec<u8>` through shortcuts, and 0.8 patch releases changed string hashes. Registers built by different builds were not comparable, and merging them silently overcounted.
 
-`StableAHash` gives the hash those versions gave on a 64-bit little-endian target without AES, built with a nightly compiler, which is how Databend ships. It no longer depends on CPU features, the compiler channel, the target or the `ahash` version. Sketches built by other builds of earlier versions (with AES, a stable compiler, or `ahash` newer than 0.8.12) hash differently from it.
+From 0.0.6 the hash is a frozen copy of the `ahash` 0.8.12 fallback hash, so it no longer depends on the compiler channel, target features, target or `ahash` version. Earlier sketches were built by one of several hashes, so pick the one that matches how they were built:
 
-The hash still depends on how std's `Hash` impls feed the hasher. They have not changed in practice, and the golden tests in `src/hash.rs` would catch a change. For a hash fully independent of Rust, hash the bytes yourself and call `add_hash`.
+| Sketches written by simple_hll ≤ 0.0.5 built with | Hash in 0.0.6 |
+|---|---|
+| a stable compiler, no AES, `ahash` 0.8.12 | `FrozenAHash`, the default of `add_object` |
+| a nightly compiler, no AES, `ahash` 0.8.12 (as Databend builds) | `FrozenAHashNightly` |
+| AES, or another `ahash` version | `ahash::AHasher` with the `legacy-ahash` feature, in the same build as before |
+| none, a new sketch | `FrozenAHash` |
+
+The two frozen hashes differ only for integers (and references to them) and for `String` / `Vec<u8>` passed by value; `&str`, `&String`, tuples and other types hash the same. A non-default hash goes through `add_object_by_hasher`:
+
+```rust
+use simple_hll::{FrozenAHashNightly, HyperLogLog};
+
+let mut hll = HyperLogLog::<14>::new();
+hll.add_object_by_hasher::<_, FrozenAHashNightly>(&42u64);
+```
+
+`legacy-ahash` keeps the old build-dependent hash, so it only matches sketches written by a build with the same `ahash` version and target features.
+
+The hashes still depend on how std's `Hash` impls feed the hasher. They have not changed in practice, and the golden tests in `src/hash.rs` would catch a change. For a hash fully independent of Rust, hash the bytes yourself and call `add_hash`.
 
 ## None-Fixed type
 

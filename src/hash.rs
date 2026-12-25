@@ -1,4 +1,4 @@
-//! The hash of [`HyperLogLog::add_object`](crate::HyperLogLog::add_object), frozen.
+//! Frozen copies of the `ahash` 0.8.12 hash that `add_object` used up to simple_hll 0.0.5.
 //!
 //! `ahash` picks its algorithm at build time: an AES one when the target has the `aes` feature
 //! (`-C target-cpu=native` on most x86 machines), a "fallback" one otherwise, and, on nightly
@@ -6,11 +6,9 @@
 //! So the same value hashed with the same fixed seeds gave different registers in different
 //! builds, and merging them silently overcounted.
 //!
-//! [`StableAHash`] reproduces the hash that simple_hll 0.0.5 gave with `ahash` 0.8.12 on a
-//! 64-bit little-endian target without AES, built with a nightly compiler: the build Databend
-//! ships. It depends on no target feature, compiler channel or dependency version. Like every
-//! hash fed through [`Hash`], it also depends on how std's `Hash` impls feed the hasher, which
-//! has not changed in practice; the golden tests below would catch it.
+//! [`FrozenAHash`] reproduces the fallback hash as a stable compiler built it, and
+//! [`FrozenAHashNightly`] as a nightly compiler built it. Neither depends on the target
+//! features, the compiler channel or the `ahash` version of the build that uses it.
 //!
 //! The code is a minimal copy of `ahash` 0.8.12 (`fallback_hash.rs`, `specialize.rs`,
 //! `random_state.rs`, `operations.rs`), Copyright (c) 2018 Tom Kaitchuck, licensed under
@@ -38,14 +36,44 @@ const PI2: [u64; 4] = [
 const MULTIPLE: u64 = 6364136223846793005;
 const ROT: u32 = 23;
 
-/// The `ahash` 0.8.12 fallback hash with simple_hll's fixed seeds, the default hash of
-/// [`HyperLogLog::add_object`](crate::HyperLogLog::add_object).
+/// The default hash of `HyperLogLog::add_object`: the hash simple_hll 0.0.5 gave when built
+/// with a **stable** compiler.
+///
+/// That is `ahash` 0.8.12 `RandomState::with_seeds(..).hash_one(x)` with simple_hll's fixed
+/// seeds, on a 64-bit little-endian target without the `aes` target feature. It gives the same
+/// output in every build: any compiler channel, target features or target.
+///
+/// Sketches written by earlier versions built with a nightly compiler (as Databend builds) need
+/// [`FrozenAHashNightly`] instead: it differs for integers and for `String` / `Vec<u8>` passed
+/// by value. Use it with `HyperLogLog::add_object_by_hasher`.
+///
+/// Like any hash fed through [`Hash`], the output also depends on how std's `Hash` impls feed
+/// the hasher. They have not changed in practice; this crate's golden tests would catch it.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct StableAHash;
+pub struct FrozenAHash;
 
-impl crate::Hasher for StableAHash {
-    /// Same as `ahash::RandomState::with_seeds(..).hash_one(x)` in the build described in the
-    /// [module docs](self).
+impl crate::Hasher for FrozenAHash {
+    #[inline]
+    fn hll_hash<T: Hash>(x: T) -> u64 {
+        let mut state = State::new();
+        x.hash(&mut state);
+        state.finish()
+    }
+}
+
+/// The hash simple_hll 0.0.5 gave when built with a **nightly** compiler, as Databend builds it.
+///
+/// Same as [`FrozenAHash`], plus the shortcuts that `ahash` 0.8.12's nightly-only
+/// specialization takes: integers (`u8` to `u128`, `i8` to `i128`, `usize`, `isize`, and
+/// references to them) finish without the final rotation, and `String` / `Vec<u8>` passed by
+/// value hash only their bytes. Every other input hashes as with [`FrozenAHash`], for example
+/// `&str`, `&String`, tuples and `&&u64`.
+///
+/// Its output does not depend on the build either, so it also works with a stable compiler.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrozenAHashNightly;
+
+impl crate::Hasher for FrozenAHashNightly {
     #[inline]
     fn hll_hash<T: Hash>(x: T) -> u64 {
         let mut state = State::new();
@@ -265,91 +293,100 @@ impl core::hash::Hasher for StrState {
 // `&x` and `x` take different `ahash` paths, so the borrows are the point.
 #[allow(clippy::needless_borrows_for_generic_args, clippy::needless_borrow)]
 mod tests {
-    use super::StableAHash;
+    use super::{FrozenAHash, FrozenAHashNightly};
     use crate::Hasher;
 
-    fn h<T: core::hash::Hash>(x: T) -> u64 {
-        StableAHash::hll_hash(x)
+    fn s<T: core::hash::Hash>(x: T) -> u64 {
+        FrozenAHash::hll_hash(x)
     }
 
-    /// Produced by `ahash` 0.8.12 `RandomState::with_seeds(SEEDS).hash_one(x)`, built with
-    /// nightly-2026-10-25 for x86_64-unknown-linux-gnu without AES.
+    fn n<T: core::hash::Hash>(x: T) -> u64 {
+        FrozenAHashNightly::hll_hash(x)
+    }
+
+    /// `input => stable, nightly`: `ahash` 0.8.12 `RandomState::with_seeds(SEEDS).hash_one(input)`
+    /// built for x86_64-unknown-linux-gnu without AES, with the stable 1.99.1 compiler and with
+    /// nightly-2026-10-25.
+    macro_rules! check_golden {
+        ($($input:expr => $stable:literal, $nightly:literal;)*) => {{
+            $(
+                assert_eq!(s($input), $stable, "FrozenAHash({})", stringify!($input));
+                assert_eq!(n($input), $nightly, "FrozenAHashNightly({})", stringify!($input));
+            )*
+        }};
+    }
+
     #[test]
     fn test_matches_ahash_0_8_12_golden_values() {
         let long: String = (0..100u8).map(|i| (b'a' + i % 26) as char).collect();
-        let cases = [
-            (h(&0u8), 0x0cdf2f770e35d20b),
-            (h(&255u8), 0x7d42bfa51d754105),
-            (h(&1u16), 0xd75776414242a799),
-            (h(&65535u16), 0x1d6ce13e0138ed4f),
-            (h(&7u32), 0xfd35fc29d8f4c300),
-            (h(&u32::MAX), 0xaf57db42735cf46e),
-            (h(&0u64), 0x0cdf2f770e35d20b),
-            (h(&42u64), 0x30f8447ee725e964),
-            (h(&u64::MAX), 0xbbbe3cf7e051c3cb),
-            (h(&-1i8), 0x7d42bfa51d754105),
-            (h(&-2i16), 0xbb7dc31d89af74b0),
-            (h(&-3i32), 0x2b1a967e1785b6a7),
-            (h(&-4i64), 0x92423ee17c14657e),
-            (h(&i64::MIN), 0xb877b0b4a922a21c),
-            (h(&0u128), 0x3c1c9e8e9bfd8652),
-            (h(&u128::MAX), 0x8fd851ed006522c4),
-            (h(&-5i128), 0xd9560610586a7e17),
-            (h(&0usize), 0x0cdf2f770e35d20b),
-            (h(&12345usize), 0x296e026c0698a0c7),
-            (h(&-6isize), 0x5c722295837128dc),
-            (h(42u64), 0x30f8447ee725e964),
-            (h(7u8), 0xfd35fc29d8f4c300),
-            (h(-9i32), 0x31f74bf4cba8da7e),
-            (h(5u128), 0x036f4ee5ff0787a7),
-            (h(3usize), 0x0f4eb0159c208a33),
-            (h(&true), 0xd75776414242a799),
-            (h(&'x'), 0xd810f780b706e86c),
-            (h(&()), 0xc4c090dc4bddc550),
-            (h(&(1u32, 2u64)), 0xdaa0a514d5febde7),
-            (h(&Some(3u64)), 0x74c2f1363186b60f),
-            (h(&None::<u64>), 0x41619be5eee1c6ba),
-            (h(&[1u64, 2, 3]), 0x9e46317da5866dcc),
-            (h(""), 0xce40d8881d5fde0f),
-            (h("a"), 0x0089501cf514df12),
-            (h("ab"), 0xf2e940a0758467d4),
-            (h("abc"), 0x3d9cc0d9b2dad4f6),
-            (h("abcd"), 0xd1504ca9627bb0c3),
-            (h("abcdefg"), 0xe5d05385b2abbdeb),
-            (h("abcdefgh"), 0x4c992ac47c2301db),
-            (h("abcdefghi"), 0x19eb4e9dce8189db),
-            (h("0123456789abcdef"), 0xf089ba18d832c471),
-            (h("0123456789abcdefg"), 0x87dd54d0bffb2b1c),
-            (
-                h("the quick brown fox jumps over the lazy dog"),
-                0x4886ce6aa227e011,
-            ),
-            (h(&&long[..33]), 0x7712f35a6e94c075),
-            (h(&long[..64]), 0xb880cb5a4be4c893),
-            (h(&long[..65]), 0xebdaf20c0dab2bb6),
-            (h(&long[..]), 0x682c9c735c60245a),
-            (h(&String::from("abc")), 0x3d9cc0d9b2dad4f6),
-            (h(&String::new()), 0xce40d8881d5fde0f),
-            (h(&&"abc"), 0x3d9cc0d9b2dad4f6),
-            (h(String::from("abc")), 0x9930001bb3ad783c),
-            (h(String::from("abcdefghijk")), 0x42c0890c6b67f16e),
-            (h(String::new()), 0x07c457690fd8c371),
-            (h(&b"bytes"[..]), 0x95a157ad86f61b0c),
-            (h(&vec![1u8, 2, 3]), 0x00522eb99b0e94f1),
-            (h(vec![1u8, 2, 3]), 0xc481aa2147f27622),
-            (h(vec![9u8; 20]), 0x5af33ec254ea3a61),
-            (h(&vec![1u32, 2]), 0xdf34952d5c39393c),
-            (h(&(String::from("k"), 1i64)), 0xdf0f3a41d716ae9f),
-            (h(&[0u8; 0][..]), 0x77f78583cce91370),
-        ];
-        for (i, (got, expected)) in cases.into_iter().enumerate() {
-            assert_eq!(got, expected, "case {i}: {got:#018x} != {expected:#018x}");
+        check_golden! {
+            &0u8 => 0x41619be5eee1c6ba, 0x0cdf2f770e35d20b;
+            &255u8 => 0xea820afa857f4a3a, 0x7d42bfa51d754105;
+            &1u16 => 0xd75776414242a799, 0xd75776414242a799;
+            &65535u16 => 0x1da9e3ad9c27c027, 0x1d6ce13e0138ed4f;
+            &7u32 => 0x0fd35fc29d8f4c30, 0xfd35fc29d8f4c300;
+            &u32::MAX => 0xda139ae7a3757abe, 0xaf57db42735cf46e;
+            &0u64 => 0x41619be5eee1c6ba, 0x0cdf2f770e35d20b;
+            &42u64 => 0x7392f4b2187c223f, 0x30f8447ee725e964;
+            &u64::MAX => 0x77c79efc0a387977, 0xbbbe3cf7e051c3cb;
+            &-1i8 => 0xea820afa857f4a3a, 0x7d42bfa51d754105;
+            &-2i16 => 0xbb7dc31d89af74b0, 0xbb7dc31d89af74b0;
+            &-3i32 => 0xa59f85e16da9cac6, 0x2b1a967e1785b6a7;
+            &-4i64 => 0x24847dc2f828cafd, 0x92423ee17c14657e;
+            &i64::MIN => 0xa8872e1dec2d2a48, 0xb877b0b4a922a21c;
+            &0u128 => 0x9e8e9bfd86523c1c, 0x3c1c9e8e9bfd8652;
+            &u128::MAX => 0xd851ed006522c48f, 0x8fd851ed006522c4;
+            &-5i128 => 0x3082c353f0becab0, 0xd9560610586a7e17;
+            &0usize => 0x41619be5eee1c6ba, 0x0cdf2f770e35d20b;
+            &12345usize => 0x36034c506394b701, 0x296e026c0698a0c7;
+            &-6isize => 0xdc4a37171c88a560, 0x5c722295837128dc;
+            42u64 => 0x7392f4b2187c223f, 0x30f8447ee725e964;
+            7u8 => 0x0fd35fc29d8f4c30, 0xfd35fc29d8f4c300;
+            -9i32 => 0x8c7dd2fd32ea369f, 0x31f74bf4cba8da7e;
+            5u128 => 0xcbfe0f0f4e06de9d, 0x036f4ee5ff0787a7;
+            3usize => 0x4114661e9d602b38, 0x0f4eb0159c208a33;
+            &true => 0xd75776414242a799, 0xd75776414242a799;
+            &'x' => 0xd810f780b706e86c, 0xd810f780b706e86c;
+            &() => 0xc4c090dc4bddc550, 0xc4c090dc4bddc550;
+            &(1u32, 2u64) => 0xdaa0a514d5febde7, 0xdaa0a514d5febde7;
+            &Some(3u64) => 0x74c2f1363186b60f, 0x74c2f1363186b60f;
+            &None::<u64> => 0x41619be5eee1c6ba, 0x41619be5eee1c6ba;
+            &[1u64, 2, 3] => 0x9e46317da5866dcc, 0x9e46317da5866dcc;
+            "" => 0xce40d8881d5fde0f, 0xce40d8881d5fde0f;
+            "a" => 0x0089501cf514df12, 0x0089501cf514df12;
+            "ab" => 0xf2e940a0758467d4, 0xf2e940a0758467d4;
+            "abc" => 0x3d9cc0d9b2dad4f6, 0x3d9cc0d9b2dad4f6;
+            "abcd" => 0xd1504ca9627bb0c3, 0xd1504ca9627bb0c3;
+            "abcdefg" => 0xe5d05385b2abbdeb, 0xe5d05385b2abbdeb;
+            "abcdefgh" => 0x4c992ac47c2301db, 0x4c992ac47c2301db;
+            "abcdefghi" => 0x19eb4e9dce8189db, 0x19eb4e9dce8189db;
+            "0123456789abcdef" => 0xf089ba18d832c471, 0xf089ba18d832c471;
+            "0123456789abcdefg" => 0x87dd54d0bffb2b1c, 0x87dd54d0bffb2b1c;
+            "the quick brown fox jumps over the lazy dog" => 0x4886ce6aa227e011, 0x4886ce6aa227e011;
+            &&long[..33] => 0x7712f35a6e94c075, 0x7712f35a6e94c075;
+            &long[..64] => 0xb880cb5a4be4c893, 0xb880cb5a4be4c893;
+            &long[..65] => 0xebdaf20c0dab2bb6, 0xebdaf20c0dab2bb6;
+            &long[..] => 0x682c9c735c60245a, 0x682c9c735c60245a;
+            &String::from("abc") => 0x3d9cc0d9b2dad4f6, 0x3d9cc0d9b2dad4f6;
+            &String::new() => 0xce40d8881d5fde0f, 0xce40d8881d5fde0f;
+            &&"abc" => 0x3d9cc0d9b2dad4f6, 0x3d9cc0d9b2dad4f6;
+            String::from("abc") => 0x3d9cc0d9b2dad4f6, 0x9930001bb3ad783c;
+            String::from("abcdefghijk") => 0xd67200f11c981e5b, 0x42c0890c6b67f16e;
+            String::new() => 0xce40d8881d5fde0f, 0x07c457690fd8c371;
+            &b"bytes"[..] => 0x95a157ad86f61b0c, 0x95a157ad86f61b0c;
+            &vec![1u8, 2, 3] => 0x00522eb99b0e94f1, 0x00522eb99b0e94f1;
+            vec![1u8, 2, 3] => 0x00522eb99b0e94f1, 0xc481aa2147f27622;
+            vec![9u8; 20] => 0xfcad1547a977e03c, 0x5af33ec254ea3a61;
+            &vec![1u32, 2] => 0xdf34952d5c39393c, 0xdf34952d5c39393c;
+            &(String::from("k"), 1i64) => 0xdf0f3a41d716ae9f, 0xdf0f3a41d716ae9f;
+            &[0u8; 0][..] => 0x77f78583cce91370, 0x77f78583cce91370;
         }
     }
 
     /// Compares with the `ahash` 0.8.12 dev-dependency when this build uses the same `ahash`
-    /// algorithm: no AES. Its integer shortcuts exist on nightly only, so integers are
-    /// compared only when `ahash` takes them.
+    /// algorithm: no AES. `ahash` takes its integer and owned-bytes shortcuts on nightly only,
+    /// so on this build `hash_one` matches one of the two frozen hashes for those inputs, and
+    /// its unspecialized `build_hasher` path always matches [`FrozenAHash`].
     #[test]
     fn test_matches_ahash_0_8_12() {
         use core::hash::BuildHasher;
@@ -362,12 +399,23 @@ mod tests {
             super::SEEDS[2],
             super::SEEDS[3],
         );
-        let generic = |x: &u64| {
+        let generic = |x: &dyn Fn(&mut ahash::AHasher)| {
             let mut hasher = seed.build_hasher();
-            core::hash::Hash::hash(&x, &mut hasher);
+            x(&mut hasher);
             core::hash::Hasher::finish(&hasher)
         };
-        let specialized = seed.hash_one(&42u64) != generic(&42u64);
+        let specialized = seed.hash_one(42u64) != generic(&|h| core::hash::Hash::hash(&42u64, h));
+        // What `hash_one` gives on this build, for inputs `ahash` may specialize.
+        let channel = |x: u64, frozen_stable: u64, frozen_nightly: u64| {
+            assert_eq!(
+                x,
+                if specialized {
+                    frozen_nightly
+                } else {
+                    frozen_stable
+                }
+            );
+        };
 
         let mut x = 0x9E37_79B9_7F4A_7C15_u64;
         for len in 0..300 {
@@ -376,38 +424,87 @@ mod tests {
                 .wrapping_add(1442695040888963407);
             let bytes: Vec<u8> = (0..len).map(|i| (x >> (i % 8 * 8)) as u8).collect();
             let text = String::from_utf8_lossy(&bytes).into_owned();
-            assert_eq!(h(&bytes), seed.hash_one(&bytes), "len {len}");
-            assert_eq!(h(&bytes[..]), seed.hash_one(&bytes[..]), "len {len}");
-            assert_eq!(h(text.as_str()), seed.hash_one(text.as_str()), "len {len}");
-            assert_eq!(h(&text), seed.hash_one(&text), "len {len}");
-            assert_eq!(h(&(x, &text)), seed.hash_one(&(x, &text)), "len {len}");
-            assert_eq!(h(&Some(x)), seed.hash_one(&Some(x)));
-            assert_eq!(h(&&x), seed.hash_one(&&x));
-            if specialized {
-                assert_eq!(h(&x), seed.hash_one(&x));
-                assert_eq!(h(&(x as i32)), seed.hash_one(&(x as i32)));
-                assert_eq!(h(&(x as u8)), seed.hash_one(&(x as u8)));
-                assert_eq!(
-                    h(&((x as u128) << 64 | 7)),
-                    seed.hash_one(&((x as u128) << 64 | 7))
-                );
-                assert_eq!(h(&(x as usize)), seed.hash_one(&(x as usize)));
-                assert_eq!(h(text.clone()), seed.hash_one(text.clone()), "len {len}");
-                assert_eq!(h(bytes.clone()), seed.hash_one(bytes.clone()), "len {len}");
+            // Never specialized: both frozen hashes match `ahash` on any compiler.
+            for (got, expected) in [
+                (s(&bytes), seed.hash_one(&bytes)),
+                (n(&bytes), seed.hash_one(&bytes)),
+                (s(&bytes[..]), seed.hash_one(&bytes[..])),
+                (n(&bytes[..]), seed.hash_one(&bytes[..])),
+                (s(text.as_str()), seed.hash_one(text.as_str())),
+                (n(text.as_str()), seed.hash_one(text.as_str())),
+                (s(&text), seed.hash_one(&text)),
+                (n(&text), seed.hash_one(&text)),
+                (s(&(x, &text)), seed.hash_one(&(x, &text))),
+                (n(&(x, &text)), seed.hash_one(&(x, &text))),
+                (s(&Some(x)), seed.hash_one(&Some(x))),
+                (n(&Some(x)), seed.hash_one(&Some(x))),
+                (s(&&x), seed.hash_one(&&x)),
+                (n(&&x), seed.hash_one(&&x)),
+            ] {
+                assert_eq!(got, expected, "len {len}");
             }
+            // Specialized on nightly only.
+            channel(seed.hash_one(&x), s(&x), n(&x));
+            channel(seed.hash_one(x as i32), s(x as i32), n(x as i32));
+            channel(seed.hash_one(&(x as u8)), s(&(x as u8)), n(&(x as u8)));
+            let wide = (x as u128) << 64 | 7;
+            channel(seed.hash_one(&wide), s(&wide), n(&wide));
+            channel(
+                seed.hash_one(&(x as usize)),
+                s(&(x as usize)),
+                n(&(x as usize)),
+            );
+            channel(
+                seed.hash_one(text.clone()),
+                s(text.clone()),
+                n(text.clone()),
+            );
+            channel(
+                seed.hash_one(bytes.clone()),
+                s(bytes.clone()),
+                n(bytes.clone()),
+            );
+            // The unspecialized path is the stable one, on any compiler.
+            assert_eq!(s(&x), generic(&|h| core::hash::Hash::hash(&x, h)));
+            assert_eq!(
+                s(text.clone()),
+                generic(&|h| core::hash::Hash::hash(&text, h))
+            );
         }
     }
 
     #[test]
-    fn test_add_object_uses_stable_hash() {
+    fn test_add_object_uses_frozen_stable_hash() {
         let mut a = crate::HyperLogLog::<14>::new();
         let mut b = crate::HyperLogLog::<14>::new();
+        let mut c = crate::HyperLogLog::<14>::new();
+        let mut d = crate::HyperLogLog::<14>::new();
         for i in 0..1000u64 {
             a.add_object(&i);
-            b.add_hash(h(&i));
+            b.add_hash(s(&i));
             a.add_object("s");
-            b.add_hash(h("s"));
+            b.add_hash(s("s"));
+            c.add_object_by_hasher::<_, FrozenAHashNightly>(&i);
+            d.add_hash(n(&i));
         }
         assert!(a == b);
+        assert!(c == d);
+        assert!(a != c, "the two hashes differ for integers");
+    }
+
+    /// `legacy-ahash` hashes exactly as 0.0.5 did in the same build, AES or not.
+    #[cfg(feature = "legacy-ahash")]
+    #[test]
+    fn test_legacy_ahash_matches_0_0_5() {
+        let mut new = crate::HyperLogLog::<14>::new();
+        let mut old = simple_hll_005::HyperLogLog::<14>::new();
+        for i in 0..1000u64 {
+            new.add_object_by_hasher::<_, ahash::AHasher>(&i);
+            old.add_object(&i);
+            let text = format!("value-{i}");
+            new.add_object_by_hasher::<_, ahash::AHasher>(text.as_str());
+            old.add_object(text.as_str());
+        }
+        assert_eq!(&new.get_registers()[..], old.get_registers());
     }
 }
