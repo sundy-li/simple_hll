@@ -94,6 +94,31 @@ impl<const P: usize> borsh::BorshDeserialize for HyperLogLog<P> {
     }
 }
 
+impl<const P: usize> HyperLogLog<P> {
+    /// Merges a Borsh-serialized [`HyperLogLog`] into this one.
+    ///
+    /// Equivalent to `self.merge(&HyperLogLog::<P>::deserialize_reader(reader)?)` and consumes
+    /// the same bytes, but sparse sketches are applied entry by entry instead of being expanded
+    /// into a dense register array first.
+    pub fn merge_borsh_reader<R: std::io::prelude::Read>(
+        &mut self,
+        reader: &mut R,
+    ) -> std::io::Result<()> {
+        let applied = match borsh::BorshDeserialize::deserialize_reader(reader)? {
+            HyperLogLogVariant::Empty => Some(()),
+            HyperLogLogVariant::Sparse { data } => self.merge_sparse(&data),
+            HyperLogLogVariant::Full(registers) => (registers.len() == Self::number_registers())
+                .then(|| crate::hyperloglog::merge_registers(&mut self.registers, &registers)),
+        };
+        applied.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("register index or count out of range for P = {P}"),
+            )
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::HyperLogLog;
@@ -112,6 +137,56 @@ mod tests {
 
         let hll = HyperLogLog::<P>::with_registers(vec![1; 1 << P]);
         json_serde_equal(&hll);
+    }
+
+    fn borsh_bytes<const Q: usize>(hll: &HyperLogLog<Q>) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        borsh::BorshSerialize::serialize(hll, &mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn test_merge_borsh_reader_matches_deserialize_then_merge() {
+        // Empty, sparse (< 1/3 registers set) and full encodings.
+        for n in [0, 1, 100, 3_000, 100_000] {
+            let mut base = HyperLogLog::<P>::new();
+            let mut other = HyperLogLog::<P>::new();
+            for i in 0..n {
+                base.add_object(&(i * 2));
+                other.add_object(&(i * 3));
+            }
+            // Trailing bytes must be left in the reader, as with `deserialize_reader`.
+            let mut bytes = borsh_bytes(&other);
+            bytes.extend_from_slice(&[0xAB, 0xCD]);
+
+            let mut expected = base.clone();
+            let mut reader = bytes.as_slice();
+            expected.merge(
+                &<HyperLogLog<P> as borsh::BorshDeserialize>::deserialize_reader(&mut reader)
+                    .unwrap(),
+            );
+            let expected_rest = reader;
+
+            let mut got = base;
+            let mut reader = bytes.as_slice();
+            got.merge_borsh_reader(&mut reader).unwrap();
+            assert!(got == expected, "n = {n}");
+            assert_eq!(reader, expected_rest, "n = {n}");
+        }
+    }
+
+    #[test]
+    fn test_merge_borsh_reader_rejects_out_of_range() {
+        let mut small = HyperLogLog::<4>::new();
+        let mut large = HyperLogLog::<P>::new();
+        large.add_hash(u64::MAX);
+        // Sparse entry with register index >= 2^4.
+        let bytes = borsh_bytes(&large);
+        assert!(small.merge_borsh_reader(&mut bytes.as_slice()).is_err());
+        // Full register array of the wrong length.
+        let full = HyperLogLog::<P>::with_registers(vec![1; 1 << P]);
+        let bytes = borsh_bytes(&full);
+        assert!(small.merge_borsh_reader(&mut bytes.as_slice()).is_err());
     }
 
     fn json_serde_equal<T>(t: &T)

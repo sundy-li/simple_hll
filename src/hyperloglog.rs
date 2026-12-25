@@ -74,9 +74,16 @@ impl<const P: usize> HyperLogLog<P> {
 
     /// Merge the other [`HyperLogLog`] into this one
     pub fn merge(&mut self, other: &Self) {
-        for i in 0..self.registers.len() {
-            self.registers[i] = self.registers[i].max(other.registers[i]);
+        merge_registers(&mut self.registers, &other.registers);
+    }
+
+    /// Raises each register in `sparse` (index, value) to at least that value.
+    pub(crate) fn merge_sparse(&mut self, sparse: &[(u16, u8)]) -> Option<()> {
+        for &(index, value) in sparse {
+            let register = self.registers.get_mut(index as usize)?;
+            *register = (*register).max(value);
         }
+        Some(())
     }
 
     /// Get the register histogram (each value in register index into
@@ -140,6 +147,66 @@ impl<const P: usize> HyperLogLog<P> {
     #[inline]
     pub fn get_registers(&self) -> &[u8] {
         &self.registers
+    }
+}
+
+/// Register-wise max of `src` into `dst`.
+///
+/// Uses explicit 128-bit SIMD (SSE2 on x86_64, NEON on aarch64, both baseline features)
+/// instead of relying on loop auto-vectorization, which is disabled when the caller is built
+/// with `opt-level = "s"`/`"z"` (and, under LTO, a per-crate `opt-level` override does not
+/// bring it back). The scalar loop is about 20x slower in that setting.
+pub(crate) fn merge_registers(dst: &mut [u8], src: &[u8]) {
+    let len = dst.len().min(src.len());
+    let (dst_chunks, dst_tail) = dst[..len].as_chunks_mut::<16>();
+    let (src_chunks, src_tail) = src[..len].as_chunks::<16>();
+    merge_registers_simd(dst_chunks, src_chunks);
+    for (d, s) in dst_tail.iter_mut().zip(src_tail) {
+        *d = (*d).max(*s);
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline]
+fn merge_registers_simd(dst: &mut [[u8; 16]], src: &[[u8; 16]]) {
+    use core::arch::x86_64::{_mm_loadu_si128, _mm_max_epu8, _mm_storeu_si128};
+    for (d, s) in dst.iter_mut().zip(src) {
+        // SAFETY: SSE2 is enabled (cfg above); both pointers address 16 readable/writable
+        // bytes, and the loads/stores are unaligned.
+        unsafe {
+            let max = _mm_max_epu8(
+                _mm_loadu_si128(d.as_ptr().cast()),
+                _mm_loadu_si128(s.as_ptr().cast()),
+            );
+            _mm_storeu_si128(d.as_mut_ptr().cast(), max);
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+fn merge_registers_simd(dst: &mut [[u8; 16]], src: &[[u8; 16]]) {
+    use core::arch::aarch64::{vld1q_u8, vmaxq_u8, vst1q_u8};
+    for (d, s) in dst.iter_mut().zip(src) {
+        // SAFETY: NEON is enabled (cfg above); both pointers address 16 readable/writable
+        // bytes.
+        unsafe {
+            let max = vmaxq_u8(vld1q_u8(d.as_ptr()), vld1q_u8(s.as_ptr()));
+            vst1q_u8(d.as_mut_ptr(), max);
+        }
+    }
+}
+
+#[cfg(not(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_feature = "neon")
+)))]
+#[inline]
+fn merge_registers_simd(dst: &mut [[u8; 16]], src: &[[u8; 16]]) {
+    for (d, s) in dst.iter_mut().zip(src) {
+        for (d, s) in d.iter_mut().zip(s) {
+            *d = (*d).max(*s);
+        }
     }
 }
 
@@ -290,6 +357,27 @@ mod tests {
         let mut hll = HyperLogLog::<P>::new();
         hll.merge(&HyperLogLog::<P>::new());
         assert_eq!(hll.count(), 0);
+    }
+
+    #[test]
+    fn test_merge_registers_matches_scalar_max() {
+        // All byte values, unaligned starts, and lengths that are not multiples of 16.
+        let src: Vec<u8> = (0..1024u32)
+            .map(|i| (i.wrapping_mul(2654435761) >> 24) as u8)
+            .collect();
+        let dst: Vec<u8> = (0..1024u32)
+            .map(|i| (i.wrapping_mul(40503) >> 8) as u8)
+            .collect();
+        for (offset, len) in [(0, 0), (0, 15), (0, 16), (1, 33), (3, 1000), (0, 1024)] {
+            let mut got = dst[offset..offset + len].to_vec();
+            crate::hyperloglog::merge_registers(&mut got, &src[..len]);
+            let expected: Vec<u8> = dst[offset..offset + len]
+                .iter()
+                .zip(&src[..len])
+                .map(|(d, s)| (*d).max(*s))
+                .collect();
+            assert_eq!(got, expected, "offset = {offset}, len = {len}");
+        }
     }
 
     #[test]
