@@ -1,53 +1,127 @@
-//! The non-zero registers of a sparse [`HyperLogLog`](crate::HyperLogLog), in an
-//! open-addressing hash table.
+//! Store non-zero registers inline, then in an open-addressing hash table.
 //!
 //! A sketch starts sparse and becomes dense once this table would take more than half the
 //! bytes of the dense register array, so a sketch of a few distinct values costs tens of bytes
 //! instead of `2^P`. The table holds exactly the registers a dense sketch would hold, so both
 //! representations give the same estimate and serialize to the same bytes.
 
-/// Slots of the first allocation.
+/// Minimum table size, also used to preserve the low-precision dense cutoff.
 const INITIAL_SLOTS: usize = 8;
 
-#[derive(Clone, Debug, Default)]
-pub(crate) struct SparseRegisters {
-    /// Empty, or a power-of-two number of slots, at most 3/4 full. A free slot is 0, a used
-    /// one is `index << 8 | rank` with `rank > 0`.
-    slots: Vec<u32>,
-    len: usize,
+// Seven packed registers plus the tag fit in 32 bytes on x86-64. Zero
+// terminates the occupied prefix since every stored rank is positive.
+const INLINE: usize = 7;
+
+#[derive(Clone, Debug)]
+pub(crate) enum SparseRegisters {
+    Inline([u32; INLINE]),
+    Table(Table),
+}
+
+impl Default for SparseRegisters {
+    fn default() -> Self {
+        Self::Inline([0; INLINE])
+    }
+}
+
+impl SparseRegisters {
+    fn slots(&self) -> &[u32] {
+        match self {
+            Self::Inline(a) => a,
+            Self::Table(t) => &t.slots,
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Inline(a) => a.iter().position(|&x| x == 0).unwrap_or(INLINE),
+            Self::Table(t) => t.len,
+        }
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (usize, u8)> + '_ {
+        self.slots()
+            .iter()
+            .filter(|&&v| v != 0)
+            .map(|&v| ((v >> 8) as usize, v as u8))
+    }
+
+    pub(crate) fn set_max(&mut self, index: u32, rank: u8, max_slots: usize) -> bool {
+        let entries = match self {
+            Self::Table(t) => return t.set_max(index, rank, max_slots),
+            Self::Inline(entries) => entries,
+        };
+        let packed = index << 8 | u32::from(rank);
+        for (i, slot) in entries.iter_mut().enumerate() {
+            if *slot == 0 {
+                if max_slots < INITIAL_SLOTS || (i + 1) * 4 > max_slots * 3 {
+                    return false;
+                }
+                *slot = packed;
+                return true;
+            }
+            if *slot >> 8 == index {
+                *slot = (*slot).max(packed);
+                return true;
+            }
+        }
+        if !self.reserve(1, max_slots) {
+            return false;
+        }
+        let Self::Table(t) = self else { unreachable!() };
+        t.set_max(index, rank, max_slots)
+    }
+
+    pub(crate) fn reserve(&mut self, additional: usize, max_slots: usize) -> bool {
+        if let Self::Table(t) = self {
+            return t.reserve(additional, max_slots);
+        }
+        let needed = self.len() + additional;
+        if needed == 0
+            || (needed <= INLINE && max_slots >= INITIAL_SLOTS && needed * 4 <= max_slots * 3)
+        {
+            return true;
+        }
+        let mut t = Table::default();
+        if !t.reserve(needed, max_slots) {
+            return false;
+        }
+        for (i, r) in self.iter() {
+            let pos = t.find(i as u32);
+            t.slots[pos] = (i as u32) << 8 | u32::from(r);
+            t.len += 1;
+        }
+        *self = Self::Table(t);
+        true
+    }
 }
 
 impl PartialEq for SparseRegisters {
     fn eq(&self, other: &Self) -> bool {
-        // Equal non-zero lengths guarantee that `other.find` has a table to probe.
-        self.len == other.len
-            && self
-                .slots
-                .iter()
-                .copied()
-                .filter(|&s| s != 0)
-                .all(|slot| other.slots[other.find(slot >> 8)] == slot)
+        if self.len() != other.len() {
+            return false;
+        }
+        self.slots()
+            .iter()
+            .copied()
+            .filter(|&x| x != 0)
+            .all(|x| match other {
+                Self::Inline(a) => a.contains(&x),
+                Self::Table(t) => t.slots[t.find(x >> 8)] == x,
+            })
     }
 }
-
 impl Eq for SparseRegisters {}
 
-impl SparseRegisters {
-    /// Number of non-zero registers.
-    #[inline]
-    pub(crate) fn len(&self) -> usize {
-        self.len
-    }
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Table {
+    /// Empty, or a power-of-two number of slots, at most 3/4 full. A free slot is 0, a used
+    /// one is `index << 8 | rank` with `rank > 0`.
+    slots: Box<[u32]>,
+    len: usize,
+}
 
-    /// The non-zero registers as `(index, rank)`, in no particular order.
-    #[inline]
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (usize, u8)> + '_ {
-        self.slots
-            .iter()
-            .filter(|slot| **slot != 0)
-            .map(|slot| ((slot >> 8) as usize, *slot as u8))
-    }
-
+impl Table {
     /// Raises register `index` to at least `rank`.
     ///
     /// Returns `false`, leaving the table unchanged, if that needs more than `max_slots`
@@ -105,8 +179,8 @@ impl SparseRegisters {
     }
 
     fn rehash(&mut self, slots: usize) {
-        let old = std::mem::replace(&mut self.slots, vec![0; slots]);
-        for slot in old.into_iter().filter(|slot| *slot != 0) {
+        let old = std::mem::replace(&mut self.slots, vec![0; slots].into_boxed_slice());
+        for slot in old.iter().copied().filter(|slot| *slot != 0) {
             let pos = self.find(slot >> 8);
             self.slots[pos] = slot;
         }
@@ -133,6 +207,27 @@ impl SparseRegisters {
 #[cfg(test)]
 mod tests {
     use super::SparseRegisters;
+
+    #[test]
+    fn inline_promotion_preserves_ranks_and_low_precision_limit() {
+        let mut s = SparseRegisters::default();
+        for i in 0..6 {
+            assert!(s.set_max(i, 1, 8));
+        }
+        assert!(!s.set_max(6, 1, 8));
+        assert!(s.set_max(6, 1, 16));
+        assert!(s.set_max(0, 5, 16));
+        assert!(s.set_max(0, 2, 16));
+        assert!(matches!(s, SparseRegisters::Inline(_)));
+        let mut reserved = s.clone();
+        assert!(reserved.reserve(1, 16));
+        assert_eq!(reserved, s);
+        assert_eq!(s, reserved);
+        assert!(s.set_max(7, 3, 16));
+        assert!(matches!(s, SparseRegisters::Table(_)));
+        assert_eq!(s.len(), 8);
+        assert!(s.iter().any(|r| r == (0, 5)));
+    }
 
     #[test]
     fn equality_ignores_capacity_and_probe_order() {
@@ -207,11 +302,11 @@ mod tests {
         assert!(sparse.reserve(0, 0), "nothing to add fits anywhere");
         assert!(sparse.set_max(7, 2, 64));
         assert!(sparse.reserve(40, 64));
-        assert_eq!(sparse.slots.len(), 64);
+        assert_eq!(sparse.slots().len(), 64);
         for index in 0..40 {
             assert!(sparse.set_max(100 + index, 1, 64));
         }
-        assert_eq!(sparse.slots.len(), 64, "no growth after reserving");
+        assert_eq!(sparse.slots().len(), 64, "no growth after reserving");
         assert!(!sparse.reserve(48, 64));
         assert_eq!(sparse.len(), 41);
         assert!(sparse.iter().any(|r| r == (7, 2)));
