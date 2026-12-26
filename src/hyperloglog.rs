@@ -251,9 +251,26 @@ impl<const P: usize> HyperLogLog<P> {
 
     /// The unrounded estimate of [`count`](Self::count).
     pub fn estimate(&self) -> f64 {
-        let histogram = self.get_histogram();
         let m = Self::number_registers() as f64;
         let q = Self::q();
+        if let Repr::Sparse(s) = &self.repr {
+            let len = s.len();
+            if len <= 32 {
+                // With no saturated ranks, tau is zero. Sum 2^-rank in units
+                // of 2^-46; even 32 rank-one terms fit exactly in an f64.
+                let mut sum = 0u64;
+                let mut largest = 0;
+                for (_, rank) in s.iter() {
+                    largest = largest.max(rank);
+                    sum += (1u64 << 46) >> rank;
+                }
+                if largest <= 46 && largest as usize <= q {
+                    let z = sum as f64 / (1u64 << 46) as f64 + m * hll_sigma((m - len as f64) / m);
+                    return 0.5 / 2_f64.ln() * m * m / z;
+                }
+            }
+        }
+        let histogram = self.get_histogram();
         let mut z = m * hll_tau((m - histogram[q + 1] as f64) / m);
         for i in histogram[1..=q].iter().rev() {
             z += *i as f64;
@@ -831,6 +848,25 @@ mod tests {
             })
             .sum();
         assert!(score.abs() < 1e-7, "score={score}");
+    }
+
+    #[test]
+    fn small_estimate_matches_histogram_at_cutoffs() {
+        for n in [1, 6, 7, 8, 31, 32, 33] {
+            for rank in [1, 46, 47, 50, 51] {
+                let mut s = HyperLogLog::<14>::new();
+                for i in 0..n {
+                    s.set_max(i, if i == 0 { rank } else { 1 });
+                }
+                let dense = HyperLogLog::<14>::with_registers(s.get_registers().into_owned());
+                assert_eq!(s.estimate().to_bits(), dense.estimate().to_bits());
+            }
+        }
+        // At P18 the saturated rank is 47.
+        let mut s = HyperLogLog::<18>::new();
+        s.add_hash(0);
+        let dense = HyperLogLog::<18>::with_registers(s.get_registers().into_owned());
+        assert_eq!(s.estimate().to_bits(), dense.estimate().to_bits());
     }
 
     #[test]
