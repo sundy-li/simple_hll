@@ -1,0 +1,15 @@
+[package]
+name = "simple-hll-cpc-bench"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.86"
+publish = false
+
+[dependencies]
+simple_hll = { path = "../..", default-features = false, features = ["serde_borsh"] }
+datasketches = { version = "=0.7.1", default-features = false, features = ["hll", "cpc"] }
+borsh = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
