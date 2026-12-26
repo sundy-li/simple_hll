@@ -7,7 +7,7 @@ repository = "https://github.com/sundy-li/simple_hll"
 edition = "2021"
 license = "Apache-2.0"
 name = "simple_hll"
-version = "0.0.6"
+version = "0.0.7"
 rust-version = "1.80"
 
 
@@ -23,7 +23,7 @@ borsh = { version = "1.2.1", features = ["derive"], optional = true}
 [dev-dependencies]
 # Cross-checks `FrozenAHash`, which freezes this version.
 ahash = { version = "=0.8.12", default-features = false, features = ["std", "no-rng"] }
-# Wire and estimate compatibility tests against the last release.
+# Wire and estimate compatibility tests against 0.0.5.
 simple_hll_005 = { package = "simple_hll", version = "=0.0.5", features = ["serde_borsh"] }
 serde_json = "1.0"
 xxhash-rust = {version = "0.8.0", features  = ["xxh3"] }

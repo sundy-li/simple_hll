@@ -72,7 +72,7 @@ Up to 0.0.5, `add_object` called `ahash` with fixed seeds. Its output depended o
 
 From 0.0.6, `add_object` uses `FrozenAHash`. On 64-bit little-endian targets it matches 0.0.5 built with `ahash` 0.8.12, no AES and the same compiler channel under default flags. Neither CPU features nor `-Zallow-features` select the algorithm anymore. Old nightly builds that excluded `specialize` used the stable hash, not the default nightly hash.
 
-**Do not mix stable and nightly integer sketches, even within 0.0.6.** The wire format identifies neither the hash nor the compiler channel. For older builds using AES or other `ahash` releases, verify compatibility before merging or rebuild from source values. Rust's `Hash` input encoding can also vary. For full control use a consistent encoding and hash and pass the result to `add_hash`.
+**Do not mix stable and nightly integer sketches, even within the same release.** The wire format identifies neither the hash nor the compiler channel. For older builds using AES or other `ahash` releases, verify compatibility before merging or rebuild from source values. Rust's `Hash` input encoding can also vary. For full control use a consistent encoding and hash and pass the result to `add_hash`.
 
 ## None-Fixed type
 
