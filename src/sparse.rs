@@ -9,9 +9,6 @@
 /// Slots of the first allocation.
 const INITIAL_SLOTS: usize = 8;
 
-/// Fibonacci hashing constant, `2^32 / golden ratio`.
-const MULTIPLIER: u32 = 0x9E37_79B1;
-
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SparseRegisters {
     /// Empty, or a power-of-two number of slots, at most 3/4 full. A free slot is 0, a used
@@ -119,14 +116,16 @@ impl SparseRegisters {
     #[inline]
     fn find(&self, index: u32) -> usize {
         let mask = self.slots.len() - 1;
-        let shift = 32 - self.slots.len().trailing_zeros();
-        let mut pos = (index.wrapping_mul(MULTIPLIER) >> shift) as usize;
+        // Register indexes are already hash bits. An odd step visits every slot
+        // in the power-of-two table, including when indexes share low bits.
+        let step = (index as usize >> self.slots.len().trailing_zeros()) | 1;
+        let mut pos = index as usize & mask;
         loop {
             let slot = self.slots[pos];
             if slot == 0 || slot >> 8 == index {
                 return pos;
             }
-            pos = (pos + 1) & mask;
+            pos = (pos + step) & mask;
         }
     }
 }
@@ -148,6 +147,25 @@ mod tests {
         assert_eq!(a, b);
         assert!(b.set_max(0, 3, 64));
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn collisions_survive_growth_and_rank_updates() {
+        // Same initial slot at every capacity; at 64 slots each adjacent
+        // pair also shares a stride. Fill to the load limit, then revisit.
+        let mut table = SparseRegisters::default();
+        for i in 0..48 {
+            assert!(table.set_max(i * 64, 1, 64));
+        }
+        for i in (0..48).rev() {
+            assert!(table.set_max(i * 64, i as u8 + 1, 64));
+            assert!(table.set_max(i * 64, 1, 64));
+        }
+        assert!(!table.set_max(48 * 64, 1, 64));
+        let mut entries: Vec<_> = table.iter().collect();
+        entries.sort_unstable();
+        let expected: Vec<_> = (0..48).map(|i| (i * 64, i as u8 + 1)).collect();
+        assert_eq!(entries, expected);
     }
 
     #[test]
