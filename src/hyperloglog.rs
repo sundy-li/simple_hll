@@ -364,7 +364,14 @@ impl<const P: usize> HyperLogLog<P> {
     #[inline]
     pub(crate) fn num_nonzero_registers(&self) -> usize {
         match &self.repr {
-            Repr::Dense(registers) => registers.iter().filter(|x| **x != 0).count(),
+            Repr::Dense(registers) => registers
+                .chunks(128)
+                .map(|chunk| {
+                    // At most 128 ones: byte sums cannot overflow, and LLVM can
+                    // reduce many lanes before widening to the final count.
+                    chunk.iter().map(|&r| u8::from(r != 0)).sum::<u8>() as usize
+                })
+                .sum(),
             Repr::Sparse(sparse) => sparse.len(),
         }
     }
@@ -678,6 +685,25 @@ mod tests {
         let mut hll = HyperLogLog::<P>::new();
         hll.merge(&HyperLogLog::new());
         assert_eq!(hll.count(), 0);
+    }
+
+    #[test]
+    fn dense_occupancy_counts_full_and_partial_chunks() {
+        fn check<const P: usize>() {
+            let m = 1usize << P;
+            for n in [0, 1, 127, 128, 129, m / 3, m / 3 + 1, m - 1, m] {
+                let mut registers = vec![0; m];
+                for i in 0..n.min(m) {
+                    registers[(i * 53) % m] = (i % 40 + 1) as u8;
+                }
+                let h = HyperLogLog::<P>::with_registers(registers);
+                assert_eq!(h.num_empty_registers(), m - n.min(m));
+            }
+        }
+        check::<4>();
+        check::<7>();
+        check::<14>();
+        check::<18>();
     }
 
     #[test]
