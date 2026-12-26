@@ -265,7 +265,7 @@ impl<const P: usize> HyperLogLog<P> {
                     sum += (1u64 << 46) >> rank;
                 }
                 if largest <= 46 && largest as usize <= q {
-                    let z = sum as f64 / (1u64 << 46) as f64 + m * hll_sigma((m - len as f64) / m);
+                    let z = sum as f64 / (1u64 << 46) as f64 + small_sigma::<P>(len);
                     return 0.5 / 2_f64.ln() * m * m / z;
                 }
             }
@@ -496,6 +496,17 @@ fn merge_chunks_16(dst: &mut [u8], src: &[u8]) -> u8 {
         max = max.max(*s);
     }
     max
+}
+
+// For small sketches the correction depends only on precision and occupancy.
+// Evaluate it with the same arithmetic as the histogram path, once per pair.
+fn small_sigma<const P: usize>(len: usize) -> f64 {
+    use std::sync::OnceLock;
+    static CACHE: [[OnceLock<f64>; 33]; 15] = [const { [const { OnceLock::new() }; 33] }; 15];
+    *CACHE[P - 4][len].get_or_init(|| {
+        let m = (1usize << P) as f64;
+        m * hll_sigma((m - len as f64) / m)
+    })
 }
 
 /// Four independent counters per rank avoid a dependency chain when adjacent
@@ -848,6 +859,21 @@ mod tests {
             })
             .sum();
         assert!(score.abs() < 1e-7, "score={score}");
+    }
+
+    #[test]
+    fn cached_sigma_matches_histogram_correction() {
+        fn check<const P: usize>() {
+            let m = 1usize << P;
+            for len in 0..=32.min(m) {
+                let expected = m as f64 * super::hll_sigma((m - len) as f64 / m as f64);
+                assert_eq!(super::small_sigma::<P>(len).to_bits(), expected.to_bits());
+            }
+        }
+        macro_rules! check_all {
+            ($($p:literal),*) => { $(check::<$p>();)* };
+        }
+        check_all!(4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18);
     }
 
     #[test]
