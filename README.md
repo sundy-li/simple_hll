@@ -80,9 +80,17 @@ Different from other hyperloglog implementation, we don't use fixed type `HyperL
 
 The reason is that in databend or other dbms, we will store the `HyperLogLog` inside the metadata. We don't want to use `HyperLogLog<Datum>` for simplicity and less overhead to hash the enum.
 
-## Estimator benchmark
+## Benchmarks
 
-See [the estimator comparison](benchmarks/estimate/README.md) to measure finalization time and estimation error against the published 0.0.6 release.
+Compare `HyperLogLog<14>` with Apache DataSketches HLL_8 (`lg_k = 14`) in one binary:
+
+```sh
+cargo bench --manifest-path benches/Cargo.toml --locked --bench hll
+```
+
+See [workloads, feature selection and measurements](benches/README.md). The benchmark package requires Rust 1.86 or newer; the library still targets Rust 1.80.
+
+See [the estimator comparison](benchmarks/estimate/README.md) for finalization time and estimation error against 0.0.6, and [the CPC comparison](benchmarks/cpc/README.md) for wire size and union accuracy.
 
 ## Contributing
 

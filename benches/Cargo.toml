@@ -1,0 +1,20 @@
+[package]
+name = "simple-hll-bench"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.86"
+publish = false
+
+[dependencies]
+datasketches = { version = "=0.7.1", default-features = false, features = ["hll"] }
+simple_hll = { path = "..", default-features = false, features = ["serde_borsh"] }
+borsh = "1"
+
+[[bench]]
+name = "hll"
+path = "src/hll.rs"
+harness = false
+
+[profile.bench]
+lto = "thin"
+codegen-units = 1
