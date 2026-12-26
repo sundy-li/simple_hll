@@ -20,7 +20,12 @@ fn main() {
         "{:<32} {:>7} {:>12} {:>12} {:>9}",
         "scenario (us/round)", "rounds", "DS HLL_8", "simple_hll", "simple/DS"
     );
-    for (n, rounds) in [(100, 50_000), (10_000, 2_000), (1_000_000, 25)] {
+    for (n, rounds) in [
+        (100, 50_000),
+        (2000, 3000),
+        (10_000, 2_000),
+        (1_000_000, 25),
+    ] {
         let values: Vec<_> = (0..n).collect();
         runner.compare(
             &format!("update/u64/{n}"),
@@ -85,10 +90,65 @@ fn main() {
             s.estimate()
         },
     );
+    post_union(&runner);
     many_small(&runner);
     for (rows, rounds) in [(100, 1500), (100_000, 800)] {
         partials(&runner, rows, rounds);
     }
+}
+
+fn post_union(runner: &Runner) {
+    use simple_hll::{FrozenAHash, Hasher};
+    let mut ds = HllUnion::new(P as u8).unwrap();
+    let mut simple = Simple::new();
+    for range in [0..3000u64, 3000..6000] {
+        let mut d = sketch();
+        let mut s = Simple::new();
+        for v in range {
+            d.update(v);
+            s.add_object(&v);
+        }
+        ds.update(&d);
+        simple.merge(&s);
+    }
+    let ds = ds.to_sketch(HllType::Hll8);
+    let values: Vec<_> = (10000..110000u64).collect();
+    let coupons: Vec<_> = values.iter().copied().map(Coupon::from_value).collect();
+    let hashes: Vec<_> = values.iter().map(FrozenAHash::hll_hash).collect();
+    runner.compare(
+        "post_union/precomputed",
+        500,
+        106000,
+        || {
+            let mut d = ds.clone();
+            d.update_with_coupons(black_box(&coupons).iter().copied());
+            d.estimate()
+        },
+        || {
+            let mut s = simple.clone();
+            for &h in black_box(&hashes) {
+                s.add_hash(h);
+            }
+            s.estimate()
+        },
+    );
+    runner.compare(
+        "post_union/values",
+        250,
+        106000,
+        || {
+            let mut d = ds.clone();
+            d.update_with_coupons(black_box(&values).iter().copied().map(Coupon::from_value));
+            d.estimate()
+        },
+        || {
+            let mut s = simple.clone();
+            for v in black_box(&values) {
+                s.add_object(v);
+            }
+            s.estimate()
+        },
+    );
 }
 
 fn many_small(runner: &Runner) {

@@ -11,6 +11,16 @@ FILTER=merge REPEAT=7 cargo bench --locked --bench hll
 
 `FILTER` is a substring of the scenario name. `REPEAT` must be positive and odd. The last column is elapsed time for simple_hll divided by DataSketches time; **below 1 means simple_hll was faster**.
 
+## Pinned upstream comparison
+
+The default manifest uses crates.io 0.7.1. To measure the same cases against [upstream b603db5](https://github.com/apache/datasketches-rust/commit/b603db5e3e70f71e322d34980ea6d6b3a43c4b75), which also reports 0.7.1, use the separate lockfile:
+
+```sh
+cargo bench --manifest-path upstream/Cargo.toml --locked --bench hll
+```
+
+Use the same flags and CPU for both runs. To refresh, change `rev` to a full commit ID and run `cargo update --manifest-path upstream/Cargo.toml -p datasketches`; review the lockfile and feature tree before reporting results.
+
 ## What is compared
 
 - `simple_hll::HyperLogLog<14>` vs `datasketches::hll::HllSketch` with `lg_k = 14` and `HllType::Hll8`. Both have 16,384 one-byte dense registers. HLL_4 and HLL_6 trade update work for compression; this is not a comparison against those formats or a claim of identical accuracy.
@@ -20,7 +30,9 @@ FILTER=merge REPEAT=7 cargo bench --locked --bench hll
 - Merges start with a fresh `HllUnion` or `HyperLogLog`, combine 64 disjoint partials, and estimate once. Memory cases borrow prebuilt sketches. Wire cases include decoding each library's own format (`HllSketch::deserialize` + `HllUnion::update` vs `merge_borsh_reader`); producing the bytes is excluded. These formats differ in size and are not interchangeable.
 - Estimate-only cases repeatedly query one prebuilt, unmerged sketch. DataSketches can read a maintained HIP estimate when dense; simple_hll builds a histogram on demand. The fastest queries are a few nanoseconds, close to loop overhead. Do not extrapolate those ratios to ingestion or union.
 
-## Example results
+- The 2,000-row case crosses the P14 sparse threshold. Both post-union cases clone a merged 6,000-value base, append 100,000 new values and estimate. `values` includes hashing; `precomputed` excludes it and reads 32-bit coupons vs 64-bit hashes, so it does not measure equivalent memory traffic.
+
+## Example results (original release workloads)
 
 Intel Core i9-12900KF, Linux x86_64, rustc 1.99.1 stable, simple_hll 0.0.6 vs datasketches 0.7.1. Median microseconds per round across seven repetitions, pinned to logical CPU 4. Same flags for both peers in each run:
 
