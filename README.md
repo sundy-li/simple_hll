@@ -23,7 +23,7 @@ println!("cardinality: {}", hll.count());
 
 ## Sparse and dense representation
 
-A new `HyperLogLog` stores only its non-zero registers, in a small hash table of 4-byte entries. It switches to the dense `2^P`-byte register array once the table would take more than half of that: at `P = 14`, a sketch of 10 distinct values takes 64 bytes, one of 1,000 takes 8 KiB, and larger ones take 16 KiB. Both forms hold the same registers, so the representation never changes `count()`, equality or the serialized bytes; it only saves memory and time when many sketches stay small, as in `GROUP BY` with many groups.
+A new `HyperLogLog` stores up to seven non-zero registers inline before allocating a hash table of 4-byte entries. Small precisions may switch to dense sooner. It switches to the dense `2^P`-byte register array once the table would take more than half of that: at `P = 14`, 10 non-zero registers use 64 heap bytes, 1,000 use 8 KiB, and dense sketches use 16 KiB. All forms hold the same registers, so the representation never changes `count()`, equality or the serialized bytes; it only saves memory and time when many sketches stay small, as in `GROUP BY` with many groups.
 
 ## Cardinality estimates
 
