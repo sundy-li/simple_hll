@@ -46,10 +46,19 @@ impl SparseRegisters {
             .map(|&v| ((v >> 8) as usize, v as u8))
     }
 
+    #[inline(always)]
     pub(crate) fn set_max(&mut self, index: u32, rank: u8, max_slots: usize) -> bool {
-        let entries = match self {
-            Self::Table(t) => return t.set_max(index, rank, max_slots),
-            Self::Inline(entries) => entries,
+        match self {
+            Self::Table(t) => t.set_max(index, rank, max_slots),
+            Self::Inline(_) => self.set_inline(index, rank, max_slots),
+        }
+    }
+
+    // Keep the unrolled list scan out of the table update loop.
+    #[inline(never)]
+    fn set_inline(&mut self, index: u32, rank: u8, max_slots: usize) -> bool {
+        let Self::Inline(entries) = self else {
+            unreachable!()
         };
         let packed = index << 8 | u32::from(rank);
         for (i, slot) in entries.iter_mut().enumerate() {
