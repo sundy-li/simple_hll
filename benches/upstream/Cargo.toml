@@ -1,0 +1,19 @@
+[package]
+name = "simple-hll-bench-upstream"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+datasketches = { git = "https://github.com/apache/datasketches-rust.git", rev = "b603db5e3e70f71e322d34980ea6d6b3a43c4b75", default-features = false, features = ["hll"] }
+simple_hll = { path = "../..", default-features = false, features = ["serde_borsh"] }
+borsh = "1"
+
+[[bench]]
+name = "hll"
+path = "../src/hll.rs"
+harness = false
+
+[profile.bench]
+lto = "thin"
+codegen-units = 1
