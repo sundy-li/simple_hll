@@ -1,5 +1,6 @@
 mod hash;
 mod hyperloglog;
+mod mle;
 mod sparse;
 
 #[cfg(feature = "serde_borsh")]

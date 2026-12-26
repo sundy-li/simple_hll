@@ -220,16 +220,17 @@ impl<const P: usize> HyperLogLog<P> {
         }
     }
 
-    /// Get the register histogram (each value in register index into
-    /// the histogram
+    /// Counts registers by rank, including the implicit zeroes in a sparse sketch.
     #[inline]
     fn get_histogram(&self) -> [u32; 64] {
         let mut histogram = [0; 64];
         match &self.repr {
             Repr::Dense(registers) => {
-                // hopefully this can be unrolled
-                for r in registers {
-                    histogram[*r as usize] += 1;
+                if P >= 10 {
+                    return dense_histogram(registers);
+                }
+                for &r in registers {
+                    histogram[r as usize] += 1;
                 }
             }
             Repr::Sparse(sparse) => {
@@ -261,6 +262,22 @@ impl<const P: usize> HyperLogLog<P> {
         z += m * hll_sigma(histogram[0] as f64 / m);
 
         0.5 / 2_f64.ln() * m * m / z
+    }
+
+    /// Ertl's maximum likelihood estimate of the cardinality, including after a merge.
+    ///
+    /// This is an opt-in alternative to [`estimate`](Self::estimate), which remains the
+    /// improved raw estimator used by [`count`](Self::count) and the error bounds.
+    /// It returns zero for an empty sketch and infinity when all registers are saturated.
+    ///
+    /// # Panics
+    /// Panics if the sketch contains a rank outside the valid range for `P`.
+    pub fn estimate_mle(&self) -> f64 {
+        let histogram = self.get_histogram();
+        assert!(histogram[Self::max_rank() + 1..]
+            .iter()
+            .all(|&count| count == 0));
+        crate::mle::estimate(&histogram, Self::number_registers() as u32, Self::q())
     }
 
     /// Lower bound of the number of unique elements, `num_std_dev` standard errors
@@ -462,6 +479,28 @@ fn merge_chunks_16(dst: &mut [u8], src: &[u8]) -> u8 {
         max = max.max(*s);
     }
     max
+}
+
+/// Four independent counters per rank avoid a dependency chain when adjacent
+/// registers have the same rank. Keep their stack space out of the sparse path.
+#[inline(never)]
+fn dense_histogram(registers: &[u8]) -> [u32; 64] {
+    let mut a = [0; 64];
+    let mut b = [0; 64];
+    let mut c = [0; 64];
+    let mut d = [0; 64];
+    // Every dense sketch has 2^P registers, with P >= 4.
+    debug_assert_eq!(registers.len() % 4, 0);
+    for chunk in registers.chunks_exact(4) {
+        a[chunk[0] as usize] += 1;
+        b[chunk[1] as usize] += 1;
+        c[chunk[2] as usize] += 1;
+        d[chunk[3] as usize] += 1;
+    }
+    for i in 0..64 {
+        a[i] += b[i] + c[i] + d[i];
+    }
+    a
 }
 
 /// Helper function sigma as defined in
@@ -734,10 +773,64 @@ mod tests {
             assert!(!dense.is_sparse());
             assert_eq!(sparse.get_registers(), dense.get_registers(), "P={Q} n={n}");
             assert_eq!(sparse.estimate(), dense.estimate(), "P={Q} n={n}");
+            assert_eq!(sparse.estimate_mle(), dense.estimate_mle(), "P={Q} n={n}");
             assert_eq!(sparse.num_empty_registers(), dense.num_empty_registers());
             assert!(sparse == dense, "P={Q} n={n}");
             assert!(dense == sparse, "P={Q} n={n}");
         }
+    }
+
+    #[test]
+    fn test_mle_known_likelihoods() {
+        const M: usize = 1 << 14;
+        type Sketch = HyperLogLog<14>;
+
+        assert_eq!(Sketch::new().estimate_mle(), 0.0);
+        assert_eq!(
+            Sketch::with_registers(vec![51; M]).estimate_mle(),
+            f64::INFINITY
+        );
+        // If every rank is k (1 <= k <= q), its probability is maximized at
+        // x / 2^k = ln(2), where x is the cardinality per register.
+        for rank in [1, 5, 50] {
+            let estimated = Sketch::with_registers(vec![rank; M]).estimate_mle();
+            let expected = M as f64 * (1u64 << rank) as f64 * 2_f64.ln();
+            assert!(
+                (estimated / expected - 1.0).abs() < 1e-8,
+                "rank={rank}: {estimated} vs {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_mle_near_saturation() {
+        const M: usize = 1 << 12;
+        const Q: u8 = 64 - 12;
+        let mut registers = vec![Q + 1; M];
+        registers[0] = Q;
+        let hll = HyperLogLog::<12>::with_registers(registers);
+        // With one rank-q register and all other registers saturated, the
+        // score is zero at cardinality / 2^64 = ln(m + 1).
+        let expected = 2_f64.powi(64) * (M as f64).ln_1p();
+        assert!((hll.estimate_mle() / expected - 1.0).abs() < 1e-8);
+    }
+
+    #[test]
+    fn test_mle_mixed_ranks() {
+        let registers = [0, 1, 1, 2, 3, 3, 8, 10, 10, 10, 10, 12, 60, 61, 61, 61];
+        let hll = HyperLogLog::<4>::with_registers(registers.to_vec());
+        // Evaluate the score in (39) directly (one exponential per rank) at
+        // the returned root; this does not use the recurrence or stopping rule.
+        let x = hll.estimate_mle() / registers.len() as f64;
+        let score: f64 = registers
+            .into_iter()
+            .map(|r| {
+                let arg = x / (1u64 << r.min(60)) as f64;
+                let tail = if r == 0 { 0.0 } else { arg / arg.exp_m1() };
+                tail - if r <= 60 { arg } else { 0.0 }
+            })
+            .sum();
+        assert!(score.abs() < 1e-7, "score={score}");
     }
 
     #[test]
@@ -773,6 +866,7 @@ mod tests {
                 got.merge(&right);
                 assert!(got == expected, "a={a} b={b}");
                 assert_eq!(got.count(), expected.count());
+                assert_eq!(got.estimate_mle(), expected.estimate_mle());
             }
         }
     }

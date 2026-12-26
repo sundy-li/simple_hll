@@ -25,9 +25,11 @@ println!("cardinality: {}", hll.count());
 
 A new `HyperLogLog` stores only its non-zero registers, in a small hash table of 4-byte entries. It switches to the dense `2^P`-byte register array once the table would take more than half of that: at `P = 14`, a sketch of 10 distinct values takes 64 bytes, one of 1,000 takes 8 KiB, and larger ones take 16 KiB. Both forms hold the same registers, so the representation never changes `count()`, equality or the serialized bytes; it only saves memory and time when many sketches stay small, as in `GROUP BY` with many groups.
 
-## Error bounds
+## Cardinality estimates
 
-`estimate()` is the unrounded `count()`. `lower_bound(k)` and `upper_bound(k)` give the range `k` standard errors (`error_rate()`, `1.04 / sqrt(2^P)`) around it, so `k = 2.0` covers about 95% of cases. The lower bound is never below the number of non-zero registers.
+`estimate()` is the unrounded `count()`. Both use Ertl's improved raw estimator. `lower_bound(k)` and `upper_bound(k)` give the range `k` standard errors (`error_rate()`, `1.04 / sqrt(2^P)`) around it, so `k = 2.0` covers about 95% of cases. The lower bound is never below the number of non-zero registers.
+
+`estimate_mle()` opts into Ertl's maximum likelihood estimator. It uses the same register histogram and works on merged sketches without changing updates, merges, or serialized state. It can modestly improve accuracy, but requires an iterative solve; benchmark it for your workload before switching. The default estimate and error bounds are unchanged.
 
 ## Merging precisions
 
@@ -77,6 +79,10 @@ From 0.0.6, `add_object` uses `FrozenAHash`. On 64-bit little-endian targets it 
 Different from other hyperloglog implementation, we don't use fixed type `HyperLogLog<T>` for the HyperLogLog instance, but we use a const generic parameter to specify the precision. The precision `P` is the number of bits to use for the register index. The number of registers is `2^P`. The precision `P` is a trade-off between the accuracy and the memory usage. The default precision is 14, which means the memory usage is about 16KB.
 
 The reason is that in databend or other dbms, we will store the `HyperLogLog` inside the metadata. We don't want to use `HyperLogLog<Datum>` for simplicity and less overhead to hash the enum.
+
+## Estimator benchmark
+
+See [the estimator comparison](benchmarks/estimate/README.md) to measure finalization time and estimation error against the published 0.0.6 release.
 
 ## Contributing
 
