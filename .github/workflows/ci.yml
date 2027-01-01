@@ -16,7 +16,7 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Format
         run: cargo fmt --all -- --check
@@ -30,7 +30,7 @@ jobs:
       run:
         working-directory: benches
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - run: cargo fmt --check
       - run: cargo clippy --locked --bench hll -- -D warnings
       - run: cargo test --locked --bench hll
@@ -39,7 +39,7 @@ jobs:
   compatibility:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - run: rustup toolchain install 1.80 nightly --profile minimal
       - name: Check MSRV with compatible dependencies
         run: |
@@ -61,7 +61,7 @@ jobs:
           # - macos-11
           - windows-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Build
         run: cargo build
 
@@ -74,7 +74,7 @@ jobs:
           # - macos-11
           - windows-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Test
         run: cargo test --all-features --all-targets --workspace
         env:
